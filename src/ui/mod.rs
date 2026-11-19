@@ -698,7 +698,7 @@ impl HardwareForgeApp {
         };
 
         div()
-            .w(px(236.))
+            .w(px(248.))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -847,12 +847,15 @@ impl HardwareForgeApp {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(20.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .justify_between()
@@ -897,6 +900,8 @@ impl HardwareForgeApp {
             // Primary dual oscilloscope strip: CPU & RAM
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .gap(px(16.))
@@ -904,6 +909,7 @@ impl HardwareForgeApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -914,6 +920,7 @@ impl HardwareForgeApp {
                             .border_color(rgb(theme::BORDER_HAIRLINE))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_row()
                                     .justify_between()
@@ -940,6 +947,8 @@ impl HardwareForgeApp {
                             ))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child(format!(
@@ -952,6 +961,7 @@ impl HardwareForgeApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -962,6 +972,7 @@ impl HardwareForgeApp {
                             .border_color(rgb(theme::BORDER_HAIRLINE))
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .flex_row()
                                     .justify_between()
@@ -991,6 +1002,8 @@ impl HardwareForgeApp {
                             ))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::TEXT_MUTED))
                                     .child(format!(
@@ -1005,6 +1018,8 @@ impl HardwareForgeApp {
             // Operational ledger: Hardware inventory + Storage/Network
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .gap(px(16.))
@@ -1012,6 +1027,7 @@ impl HardwareForgeApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
@@ -1051,6 +1067,7 @@ impl HardwareForgeApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -1196,12 +1213,15 @@ impl HardwareForgeApp {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(18.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .justify_between()
@@ -1321,6 +1341,7 @@ impl HardwareForgeApp {
             .id(SharedString::from(format!("prof-{profile:?}")))
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -1393,24 +1414,27 @@ impl HardwareForgeApp {
     ) -> impl IntoElement {
         // 2x2 grid so all 4 profiles have generous room and never clip on any DPI.
         let profile_grid = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(10.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
-                    .min_w_0()
                     .gap(px(10.))
                     .child(self.render_profile_card(ProfileKind::LightOffice, cx))
                     .child(self.render_profile_card(ProfileKind::HeavyOffice, cx)),
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
-                    .min_w_0()
                     .gap(px(10.))
                     .child(self.render_profile_card(ProfileKind::Developer, cx))
                     .child(self.render_profile_card(ProfileKind::Gamer, cx)),
@@ -1626,13 +1650,16 @@ impl HardwareForgeApp {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(16.))
             .pb(px(16.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .justify_between()
@@ -1805,9 +1832,10 @@ impl HardwareForgeApp {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(16.))
             .child(
                 div()
@@ -1844,9 +1872,10 @@ impl HardwareForgeApp {
         let token_configured = self.config.effective_update_token().is_some();
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .min_w_0()
             .gap(px(18.))
             .child(
                 div()
@@ -2046,39 +2075,55 @@ impl Render for HardwareForgeApp {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .bg(rgb(theme::BG_CANVAS))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .child(self.render_rail(&hw, available.is_some(), cx))
             .child(
                 div()
-                    .id("main-scroll-workspace")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .p(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .when_some(banner, |el, (msg, is_err)| {
-                        el.child(
-                            div()
-                                .p(px(12.))
-                                .rounded(px(6.))
-                                .bg(if is_err { rgb(0x2F1215) } else { rgb(0x0D2B22) })
-                                .border_1()
-                                .border_color(if is_err {
-                                    rgb(theme::STATUS_FAIL)
-                                } else {
-                                    rgb(theme::STATUS_PASS)
-                                })
-                                .text_size(px(12.))
-                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                .child(msg),
-                        )
-                    })
-                    .child(content),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("main-scroll-workspace")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .p(px(24.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .when_some(banner, |el, (msg, is_err)| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p(px(12.))
+                                                .rounded(px(6.))
+                                                .bg(if is_err {
+                                                    rgb(0x2F1215)
+                                                } else {
+                                                    rgb(0x0D2B22)
+                                                })
+                                                .border_1()
+                                                .border_color(if is_err {
+                                                    rgb(theme::STATUS_FAIL)
+                                                } else {
+                                                    rgb(theme::STATUS_PASS)
+                                                })
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(msg),
+                                        )
+                                    })
+                                    .child(content),
+                            ),
+                    ),
             )
     }
 }
