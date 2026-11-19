@@ -14,6 +14,7 @@ Aplicación de escritorio multiplataforma (**macOS** y **Windows**) construida e
 - **Perfiles de rendimiento con diff y comandos auditables**:
   - **Oficina Liviano**: eficiencia energética, silencio térmico y duración de batería.
   - **Oficina Pesado**: respuesta sostenida sin throttling para Excel pesados, macros y Word extensos.
+  - **Desarrollador**: alto rendimiento sostenido, cero suspensión AC, red sin cortes y prioridad equitativa de CPU (sin estrangular Docker, compiladores ni watchers en segundo plano).
   - **Gamer**: mínima latencia de red/sistema, cero ahorro agresivo en placa de red y máxima prioridad en primer plano.
 - **Seguridad y Rollback en 1 clic**:
   - Corre sin privilegios de administrador; solo solicita elevación nativa (`osascript` en macOS / UAC en Windows) al confirmar cambios.

@@ -1,21 +1,51 @@
 //! Windows implementation of [`SystemAdapter`].
 //!
-//! Uses built-in Windows tooling (`powercfg` and PowerShell CIM/NetAdapter/Registry
-//! cmdlets) and requests UAC elevation on demand via a single elevated PowerShell
-//! invocation when applying optimizations.
+//! Uses built-in Windows tooling (`powercfg` and a single consolidated
+//! PowerShell JSON query with `CREATE_NO_WINDOW`) so inspecting system settings
+//! never flashes console windows or stalls the UI thread. Elevation is
+//! requested on demand via a single UAC prompt when applying changes.
 
 use crate::platform::{
     ExecutionPlan, ExecutionReport, HardwareExtras, PlannedCommand, PlatformKind, SettingChange,
     SettingKey, SystemAdapter, SystemSettingsState,
 };
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+
+/// Prevents hidden child `powershell`/`powercfg` processes from flashing console windows.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Standard Windows Power Plan GUIDs.
 const SCHEME_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const SCHEME_HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 const SCHEME_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+
+#[derive(Debug, Default, Deserialize)]
+struct WinStateJson {
+    #[serde(default)]
+    iface: String,
+    #[serde(default)]
+    dns: String,
+    #[serde(default)]
+    game_mode: Option<u32>,
+    #[serde(default)]
+    priority: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WinExtrasJson {
+    #[serde(default)]
+    gpu: String,
+    #[serde(default)]
+    disk: String,
+    #[serde(default)]
+    battery: String,
+    #[serde(default)]
+    ram: String,
+}
 
 /// Native Windows system adapter.
 pub struct WindowsAdapter;
@@ -29,39 +59,37 @@ impl SystemAdapter for WindowsAdapter {
         let scheme_out = run_stdout("powercfg", &["/getactivescheme"]).unwrap_or_default();
         let power_mode = parse_windows_power_scheme(&scheme_out);
 
-        let primary_network_service = run_ps(
-            "(Get-NetAdapter | Where-Object Status -eq 'Up' | Select-Object -First 1 -ExpandProperty Name)",
-        )
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Ethernet".to_string());
+        // Single consolidated PowerShell call returning JSON (avoids 4x cold-start overhead).
+        let ps_script = r#"
+$iface = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1 -ExpandProperty Name)
+if (-not $iface) { $iface = 'Ethernet' }
+$dnsList = (Get-DnsClientServerAddress -InterfaceAlias $iface -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ServerAddresses)
+$dns = if ($dnsList) { $dnsList -join ', ' } else { '' }
+$gm = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled
+$pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation
+@{ iface = "$iface"; dns = "$dns"; game_mode = $gm; priority = $pr } | ConvertTo-Json -Compress
+"#;
 
-        let dns_raw = run_ps(&format!(
-            "(Get-DnsClientServerAddress -InterfaceAlias '{}' -AddressFamily IPv4 | Select-Object -First 1 -ExpandProperty ServerAddresses) -join ', '",
-            ps_escape(&primary_network_service)
-        ))
-        .unwrap_or_default();
-        let dns_servers = if dns_raw.trim().is_empty() {
+        let parsed: WinStateJson = run_ps(ps_script)
+            .and_then(|raw| serde_json::from_str(raw.trim()).ok())
+            .unwrap_or_default();
+
+        let primary_network_service = if parsed.iface.trim().is_empty() {
+            "Ethernet".to_string()
+        } else {
+            parsed.iface.trim().to_string()
+        };
+        let dns_servers = if parsed.dns.trim().is_empty() {
             "system".to_string()
         } else {
-            dns_raw.trim().to_string()
+            parsed.dns.trim().to_string()
         };
-
-        let game_mode_raw = run_ps(
-            "(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled",
-        )
-        .unwrap_or_default();
-        let game_mode = if game_mode_raw.trim() == "1" {
+        let game_mode = if parsed.game_mode == Some(1) {
             "enabled".to_string()
         } else {
             "disabled".to_string()
         };
-
-        let prio_raw = run_ps(
-            "(Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation",
-        )
-        .unwrap_or_default();
-        let foreground_priority = if prio_raw.trim() == "38" {
+        let foreground_priority = if parsed.priority == Some(38) {
             "foreground".to_string()
         } else {
             "balanced".to_string()
@@ -81,38 +109,28 @@ impl SystemAdapter for WindowsAdapter {
     }
 
     fn read_hardware_extras(&self) -> HardwareExtras {
-        let gpu_summary = run_ps(
-            "(Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name)",
-        )
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Adaptador de pantalla Windows".into());
+        let ps_script = r#"
+$gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name)
+$disk = (Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty HealthStatus)
+$batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
+$ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Speed)
+@{
+  gpu = if ($gpu) { "$gpu" } else { '' }
+  disk = if ($disk) { "SMART $disk" } else { '' }
+  battery = if ($batt) { "$batt%" } else { '' }
+  ram = if ($ram) { "$ram MHz" } else { '' }
+} | ConvertTo-Json -Compress
+"#;
 
-        let disk_health_summary =
-            run_ps("(Get-PhysicalDisk | Select-Object -First 1 -ExpandProperty HealthStatus)")
-                .map(|s| format!("SMART {}", s.trim()))
-                .filter(|s| s.len() > 6)
-                .unwrap_or_else(|| "Salud de disco no reportada".into());
-
-        let battery_summary = run_ps(
-            "(Get-CimInstance Win32_Battery | Select-Object -First 1 | ForEach-Object { \"$($_.EstimatedChargeRemaining)%\" })",
-        )
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Desktop / Alimentación AC".into());
-
-        let ram_details = run_ps(
-            "(Get-CimInstance Win32_PhysicalMemory | Select-Object -First 1 | ForEach-Object { \"$($_.Speed) MHz\" })",
-        )
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "DDR RAM".into());
+        let parsed: WinExtrasJson = run_ps(ps_script)
+            .and_then(|raw| serde_json::from_str(raw.trim()).ok())
+            .unwrap_or_default();
 
         HardwareExtras {
-            gpu_summary,
-            battery_summary,
-            disk_health_summary,
-            ram_details,
+            gpu_summary: non_empty_or(parsed.gpu, "Adaptador de pantalla Windows"),
+            battery_summary: non_empty_or(parsed.battery, "Desktop / Alimentación AC"),
+            disk_health_summary: non_empty_or(parsed.disk, "Salud de disco no reportada"),
+            ram_details: non_empty_or(parsed.ram, "DDR RAM"),
         }
     }
 
@@ -148,13 +166,14 @@ impl SystemAdapter for WindowsAdapter {
         let output = if plan.requires_elevation {
             let escaped = ps_escape(&script_path.to_string_lossy());
             Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
                     &format!(
-                        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'; exit $p.ExitCode",
+                        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'; exit $p.ExitCode",
                         escaped
                     ),
                 ])
@@ -162,6 +181,7 @@ impl SystemAdapter for WindowsAdapter {
                 .with_context(|| "No se pudo solicitar elevación UAC en Windows")?
         } else {
             Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
                     "-ExecutionPolicy",
@@ -314,6 +334,15 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
     }
 }
 
+fn non_empty_or(value: String, fallback: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn parse_windows_power_scheme(output: &str) -> String {
     let lower = output.to_ascii_lowercase();
     if lower.contains(SCHEME_HIGH_PERFORMANCE)
@@ -336,7 +365,11 @@ fn ps_escape(input: &str) -> String {
 }
 
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
+    let out = Command::new(program)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .output()
+        .ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
@@ -345,5 +378,8 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn run_ps(script: &str) -> Option<String> {
-    run_stdout("powershell", &["-NoProfile", "-Command", script])
+    run_stdout(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
 }

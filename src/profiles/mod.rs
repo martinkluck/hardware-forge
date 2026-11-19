@@ -1,8 +1,8 @@
 //! Performance profiles and recommendation diff engine.
 //!
 //! Translates the user's workload goal (**Oficina Liviano**, **Oficina Pesado**,
-//! or **Gamer**) into concrete, auditable OS setting targets and compares them
-//! against the live [`SystemSettingsState`].
+//! **Desarrollador**, or **Gamer**) into concrete, auditable OS setting targets
+//! and compares them against the live [`SystemSettingsState`].
 
 use crate::platform::{SettingChange, SettingKey, SystemSettingsState};
 use serde::{Deserialize, Serialize};
@@ -14,19 +14,27 @@ pub enum ProfileKind {
     LightOffice,
     /// Large Excel workbooks, macros, heavy Word documents, multitasking — sustained responsiveness.
     HeavyOffice,
+    /// IDEs, builds, Docker, local DBs, SSH — sustained power without throttling background services.
+    Developer,
     /// Gaming — lowest latency, zero power-saving throttling, optimized network & foreground priority.
     Gamer,
 }
 
 impl ProfileKind {
-    /// All available profiles in display order.
-    pub const ALL: [ProfileKind; 3] = [Self::LightOffice, Self::HeavyOffice, Self::Gamer];
+    /// All available profiles in 2x2 display order.
+    pub const ALL: [ProfileKind; 4] = [
+        Self::LightOffice,
+        Self::HeavyOffice,
+        Self::Developer,
+        Self::Gamer,
+    ];
 
     /// Display name in Spanish.
     pub fn title(self) -> &'static str {
         match self {
             Self::LightOffice => "Oficina Liviano",
             Self::HeavyOffice => "Oficina Pesado",
+            Self::Developer => "Desarrollador",
             Self::Gamer => "Gamer",
         }
     }
@@ -35,13 +43,16 @@ impl ProfileKind {
     pub fn description(self) -> &'static str {
         match self {
             Self::LightOffice => {
-                "Word, navegador y reuniones. Prioriza eficiencia energética, menor calor y silencio."
+                "Word, navegador y reuniones. Prioriza silencio térmico, eficiencia y batería."
             }
             Self::HeavyOffice => {
-                "Excel pesados, macros, documentos extensos y multitarea. Prioriza respuesta sostenida sin throttling."
+                "Excel pesados, macros y multitarea exigente. Prioriza respuesta sostenida al frente."
+            }
+            Self::Developer => {
+                "IDEs, compilaciones, Docker y SSH. Alto rendimiento sin estrangular procesos en segundo plano."
             }
             Self::Gamer => {
-                "Máximo rendimiento sostenido, mínima latencia de red (DNS + TCP) y cero ahorro agresivo."
+                "Máximo rendimiento, baja latencia de red (DNS + TCP) y prioridad total a la ventana activa."
             }
         }
     }
@@ -51,6 +62,7 @@ impl ProfileKind {
         match self {
             Self::LightOffice => "oficina-liviano",
             Self::HeavyOffice => "oficina-pesado",
+            Self::Developer => "desarrollador",
             Self::Gamer => "gamer",
         }
     }
@@ -193,6 +205,50 @@ pub fn evaluate_profile(
                 "Asigna prioridad de planificación a la ventana activa (Excel/Word) para respuesta inmediata.",
             ),
         ],
+        ProfileKind::Developer => vec![
+            (
+                SettingKey::PowerMode,
+                "high_performance",
+                ImpactLevel::High,
+                "Mantiene frecuencia sostenida en compilaciones (Cargo/Node/Docker) y suites de tests.",
+            ),
+            (
+                SettingKey::AcSleepMinutes,
+                "0",
+                ImpactLevel::Medium,
+                "Evita que el equipo se suspenda en corriente durante builds largos, contenedores o servidores locales.",
+            ),
+            (
+                SettingKey::DnsServers,
+                "1.1.1.1, 8.8.8.8",
+                ImpactLevel::Medium,
+                "Resolución DNS rápida para crates.io, npm, Docker Hub, GitHub y APIs remotas.",
+            ),
+            (
+                SettingKey::NetworkPowerSaving,
+                "disabled",
+                ImpactLevel::High,
+                "Evita cortes en sesiones SSH, túneles VPN, contenedores y descargas prolongadas.",
+            ),
+            (
+                SettingKey::NetworkLowLatency,
+                "optimized",
+                ImpactLevel::Medium,
+                "Mejora la respuesta interactiva de SSH, git push/pull y llamadas a APIs.",
+            ),
+            (
+                SettingKey::GameMode,
+                "disabled",
+                ImpactLevel::High,
+                "No restringe procesos en segundo plano para que Docker, watchers, compiladores y DBs corran a plena capacidad.",
+            ),
+            (
+                SettingKey::ForegroundPriority,
+                "balanced",
+                ImpactLevel::High,
+                "Reparte CPU equitativamente entre el IDE en primer plano y los builds/servicios en segundo plano.",
+            ),
+        ],
         ProfileKind::Gamer => vec![
             (
                 SettingKey::PowerMode,
@@ -287,6 +343,21 @@ mod tests {
         let recs = evaluate_profile(ProfileKind::Gamer, &state);
         assert_eq!(recs.len(), 7);
         assert!(recs.iter().all(|r| !r.already_optimal));
+    }
+
+    #[test]
+    fn developer_profile_keeps_background_services_unthrottled() {
+        let state = sample_balanced_state();
+        let recs = evaluate_profile(ProfileKind::Developer, &state);
+        let game_mode = recs.iter().find(|r| r.key == SettingKey::GameMode).unwrap();
+        let fg_prio = recs
+            .iter()
+            .find(|r| r.key == SettingKey::ForegroundPriority)
+            .unwrap();
+        assert_eq!(game_mode.recommended_value, "disabled");
+        assert!(game_mode.already_optimal);
+        assert_eq!(fg_prio.recommended_value, "balanced");
+        assert!(fg_prio.already_optimal);
     }
 
     #[test]

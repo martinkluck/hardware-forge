@@ -1,29 +1,40 @@
 //! GPUI application root and operational views for HardwareForge.
 //!
-//! Organizes the interface into a fixed left navigation rail and five focused
-//! workspaces:
+//! Organizes the interface into a fixed left navigation rail (with our bespoke
+//! embedded emblem) and five focused workspaces:
 //! 1. **Telemetría**: live hardware status, oscilloscope strips, and inventory.
-//! 2. **Tests de Hardware**: active stress & integrity diagnostics.
-//! 3. **Perfiles**: Light Office, Heavy Office, and Gamer diff + command preview.
+//! 2. **Tests de Hardware**: active stress & integrity diagnostics with live
+//!    progress, cancellation, and Markdown report export.
+//! 3. **Perfiles**: 2x2 grid (*Oficina Liviano*, *Oficina Pesado*, *Desarrollador*,
+//!    *Gamer*) + non-clipping diff table + exact command preview.
 //! 4. **Snapshots**: automatic pre-apply backups with 1-click rollback.
 //! 5. **Actualizaciones**: private GitHub Releases updater with SHA-256 verification.
+//!
+//! All OS inspection, optimization apply, rollback, benchmark, and HTTP work runs
+//! strictly on background threads so the GPUI render loop never stalls.
 
 pub mod components;
 pub mod theme;
 
-use crate::benchmarks::{self, TestKind, TestResult};
+use crate::benchmarks::{self, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
 use crate::hardware::{HardwareSnapshot, HealthStatus, TelemetryCollector};
 use crate::optimizer::{ConfigSnapshot, Optimizer};
 use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSettingsState};
 use crate::profiles::{self, ProfileKind, Recommendation};
 use crate::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, UpdateInfo};
-use gpui::{App, Context, FontWeight, IntoElement, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    App, Context, FontWeight, Image, ImageFormat, IntoElement, SharedString, Window, div, img,
+    prelude::*, px, rgb,
+};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+/// Embedded 64x64 HardwareForge emblem PNG rendered in the sidebar header.
+const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/icon-64.png");
 
 /// Active navigation view in the left rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +70,12 @@ impl ActiveTab {
 #[derive(Default)]
 struct AsyncBridge {
     latest_hardware: Option<HardwareSnapshot>,
+    system_state: Option<SystemSettingsState>,
+    system_loading: bool,
+    applying_changes: bool,
+    snapshots: Vec<ConfigSnapshot>,
     test_results: HashMap<TestKind, TestResult>,
-    running_test: Option<TestKind>,
+    active_progress: Option<TestProgress>,
     suite_running: bool,
     update_status: Option<String>,
     available_update: Option<UpdateInfo>,
@@ -74,36 +89,37 @@ pub struct HardwareForgeApp {
     adapter: Arc<dyn SystemAdapter>,
     optimizer: Arc<Optimizer>,
     config: AppConfig,
-    system_state: Option<SystemSettingsState>,
-    recommendations: Vec<Recommendation>,
+    logo_image: Arc<Image>,
     selected_keys: HashSet<SettingKey>,
-    snapshots: Vec<ConfigSnapshot>,
+    selection_initialized: bool,
     bridge: Arc<Mutex<AsyncBridge>>,
     cancel_flag: Arc<AtomicBool>,
 }
 
 impl HardwareForgeApp {
-    /// Initializes HardwareForge, reads initial OS state, and spawns the 1 Hz
-    /// hardware telemetry collector.
+    /// Initializes HardwareForge without blocking the UI thread and spawns
+    /// background workers for telemetry, OS state inspection, and update checks.
     pub fn new(cx: &mut Context<Self>) -> Self {
         let adapter: Arc<dyn SystemAdapter> = Arc::from(platform::native_adapter());
         let optimizer = Arc::new(Optimizer::default_store());
         let config = AppConfig::load();
-        let system_state = adapter.read_system_state().ok();
-        let recommendations = system_state
-            .as_ref()
-            .map(|s| profiles::evaluate_profile(config.active_profile, s))
-            .unwrap_or_default();
-        let selected_keys: HashSet<SettingKey> = recommendations
-            .iter()
-            .filter(|r| !r.already_optimal)
-            .map(|r| r.key)
-            .collect();
-        let snapshots = optimizer.list_snapshots().unwrap_or_default();
+        let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG_BYTES.to_vec()));
 
-        let bridge = Arc::new(Mutex::new(AsyncBridge::default()));
+        let initial_snapshots = optimizer.list_snapshots().unwrap_or_default();
+        let bridge = Arc::new(Mutex::new(AsyncBridge {
+            system_loading: true,
+            snapshots: initial_snapshots,
+            ..Default::default()
+        }));
 
-        // Spawn dedicated telemetry sampling thread (1 Hz) so sysinfo never blocks UI.
+        // 1. Background OS settings read (never blocks window startup on Windows/macOS).
+        spawn_system_state_refresh(
+            Arc::clone(&adapter),
+            Arc::clone(&optimizer),
+            Arc::clone(&bridge),
+        );
+
+        // 2. Dedicated 1 Hz hardware telemetry thread.
         let tel_bridge = Arc::clone(&bridge);
         let tel_adapter = Arc::clone(&adapter);
         thread::spawn(move || {
@@ -118,7 +134,7 @@ impl HardwareForgeApp {
             }
         });
 
-        // Trigger a silent update check on startup if enabled and token is available.
+        // 3. Silent startup update check when enabled and token is available.
         if config.auto_check_updates {
             let token = config.effective_update_token();
             let upd_bridge = Arc::clone(&bridge);
@@ -136,13 +152,22 @@ impl HardwareForgeApp {
             });
         }
 
-        // Periodic UI refresh timer on the GPUI executor to pull fresh telemetry/test updates.
+        // 4. Adaptive UI refresh loop (150ms when tests/ops are active, 500ms at rest).
+        let tick_bridge = Arc::clone(&bridge);
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let updated = this.update(cx, |_view, cx| {
+                let fast = tick_bridge
+                    .lock()
+                    .map(|g| g.active_progress.is_some() || g.system_loading || g.applying_changes)
+                    .unwrap_or(false);
+                let interval = if fast {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_millis(500)
+                };
+                cx.background_executor().timer(interval).await;
+                let updated = this.update(cx, |view, cx| {
+                    view.sync_initial_selection();
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -157,36 +182,59 @@ impl HardwareForgeApp {
             adapter,
             optimizer,
             config,
-            system_state,
-            recommendations,
-            selected_keys,
-            snapshots,
+            logo_image,
+            selected_keys: HashSet::new(),
+            selection_initialized: false,
             bridge,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Automatically selects non-optimal recommendations once the first OS state arrives.
+    fn sync_initial_selection(&mut self) {
+        if self.selection_initialized {
+            return;
+        }
+        let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
+        if let Some(state) = state {
+            let recs = profiles::evaluate_profile(self.config.active_profile, &state);
+            self.selected_keys = recs
+                .iter()
+                .filter(|r| !r.already_optimal)
+                .map(|r| r.key)
+                .collect();
+            self.selection_initialized = true;
         }
     }
 
     fn select_profile(&mut self, profile: ProfileKind, cx: &mut Context<Self>) {
         self.config.active_profile = profile;
         let _ = self.config.save();
-        self.refresh_profile_diff();
+        if let Some(state) = self.bridge.lock().ok().and_then(|g| g.system_state.clone()) {
+            let recs = profiles::evaluate_profile(profile, &state);
+            self.selected_keys = recs
+                .iter()
+                .filter(|r| !r.already_optimal)
+                .map(|r| r.key)
+                .collect();
+            self.selection_initialized = true;
+        }
         cx.notify();
     }
 
-    fn refresh_profile_diff(&mut self) {
-        self.system_state = self.adapter.read_system_state().ok();
-        self.recommendations = self
-            .system_state
-            .as_ref()
-            .map(|s| profiles::evaluate_profile(self.config.active_profile, s))
-            .unwrap_or_default();
-        self.selected_keys = self
-            .recommendations
-            .iter()
-            .filter(|r| !r.already_optimal)
-            .map(|r| r.key)
-            .collect();
-        self.snapshots = self.optimizer.list_snapshots().unwrap_or_default();
+    fn request_system_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut guard) = self.bridge.lock() {
+            if guard.system_loading {
+                return;
+            }
+            guard.system_loading = true;
+        }
+        spawn_system_state_refresh(
+            Arc::clone(&self.adapter),
+            Arc::clone(&self.optimizer),
+            Arc::clone(&self.bridge),
+        );
+        cx.notify();
     }
 
     fn toggle_recommendation(&mut self, key: SettingKey, cx: &mut Context<Self>) {
@@ -196,15 +244,25 @@ impl HardwareForgeApp {
         cx.notify();
     }
 
-    fn current_plan(&self) -> ExecutionPlan {
-        let Some(state) = &self.system_state else {
+    fn evaluate_current(&self, state: &Option<SystemSettingsState>) -> Vec<Recommendation> {
+        state
+            .as_ref()
+            .map(|s| profiles::evaluate_profile(self.config.active_profile, s))
+            .unwrap_or_default()
+    }
+
+    fn build_plan_for(
+        &self,
+        state: &Option<SystemSettingsState>,
+        recs: &[Recommendation],
+    ) -> ExecutionPlan {
+        let Some(state) = state else {
             return ExecutionPlan {
                 commands: Vec::new(),
                 requires_elevation: false,
             };
         };
-        let changes: Vec<_> = self
-            .recommendations
+        let changes: Vec<_> = recs
             .iter()
             .filter(|r| !r.already_optimal && self.selected_keys.contains(&r.key))
             .map(|r| r.to_change(&state.primary_network_service))
@@ -213,11 +271,12 @@ impl HardwareForgeApp {
     }
 
     fn apply_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.system_state.clone() else {
+        let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
+        let Some(state) = state else {
             return;
         };
-        let changes: Vec<_> = self
-            .recommendations
+        let recs = profiles::evaluate_profile(self.config.active_profile, &state);
+        let changes: Vec<_> = recs
             .iter()
             .filter(|r| !r.already_optimal && self.selected_keys.contains(&r.key))
             .map(|r| r.to_change(&state.primary_network_service))
@@ -226,91 +285,142 @@ impl HardwareForgeApp {
             return;
         }
 
-        match self.optimizer.apply_changes(
-            self.adapter.as_ref(),
-            self.config.active_profile,
-            &state,
-            &changes,
-        ) {
-            Ok((snap, report)) => {
-                if let Ok(mut guard) = self.bridge.lock() {
-                    if report.succeeded {
-                        guard.banner_message = Some((
-                            format!(
-                                "Se aplicaron {} optimizaciones. Backup guardado: {}",
-                                report.applied_count, snap.id
-                            ),
-                            false,
-                        ));
-                    } else {
-                        guard.banner_message = Some((
-                            format!(
-                                "La aplicación fue cancelada o devolvió error: {}",
-                                report.stderr.trim()
-                            ),
-                            true,
-                        ));
+        if let Ok(mut guard) = self.bridge.lock() {
+            if guard.applying_changes {
+                return;
+            }
+            guard.applying_changes = true;
+            guard.banner_message = Some((
+                "Aplicando optimizaciones y guardando backup (aceptá el diálogo de permisos si aparece)...".into(),
+                false,
+            ));
+        }
+
+        let adapter = Arc::clone(&self.adapter);
+        let optimizer = Arc::clone(&self.optimizer);
+        let bridge = Arc::clone(&self.bridge);
+        let profile = self.config.active_profile;
+
+        thread::spawn(move || {
+            let outcome = optimizer.apply_changes(adapter.as_ref(), profile, &state, &changes);
+            let refreshed = adapter.read_system_state().ok();
+            let snaps = optimizer.list_snapshots().unwrap_or_default();
+
+            if let Ok(mut guard) = bridge.lock() {
+                guard.applying_changes = false;
+                if let Some(new_state) = refreshed {
+                    guard.system_state = Some(new_state);
+                }
+                guard.snapshots = snaps;
+                match outcome {
+                    Ok((snap, report)) => {
+                        if report.succeeded {
+                            guard.banner_message = Some((
+                                format!(
+                                    "Se aplicaron {} optimizaciones. Backup guardado: {}",
+                                    report.applied_count, snap.id
+                                ),
+                                false,
+                            ));
+                        } else {
+                            guard.banner_message = Some((
+                                format!(
+                                    "La aplicación fue cancelada o devolvió error: {}",
+                                    report.stderr.trim()
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        guard.banner_message =
+                            Some((format!("Error aplicando cambios: {err}"), true));
                     }
                 }
-                self.refresh_profile_diff();
             }
-            Err(err) => {
-                if let Ok(mut guard) = self.bridge.lock() {
-                    guard.banner_message = Some((format!("Error aplicando cambios: {err}"), true));
-                }
-            }
-        }
+        });
         cx.notify();
     }
 
     fn rollback_snapshot(&mut self, snapshot: ConfigSnapshot, cx: &mut Context<Self>) {
-        let Some(current) = self.system_state.clone() else {
+        let current = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
+        let Some(current) = current else {
             return;
         };
-        match self
-            .optimizer
-            .rollback_snapshot(self.adapter.as_ref(), &snapshot, &current)
-        {
-            Ok(report) => {
-                if let Ok(mut guard) = self.bridge.lock() {
-                    if report.succeeded {
-                        guard.banner_message = Some((
-                            format!("Snapshot {} restaurado correctamente.", snapshot.id),
-                            false,
-                        ));
-                    } else {
-                        guard.banner_message = Some((
-                            format!("Error al revertir snapshot: {}", report.stderr.trim()),
-                            true,
-                        ));
+
+        if let Ok(mut guard) = self.bridge.lock() {
+            if guard.applying_changes {
+                return;
+            }
+            guard.applying_changes = true;
+            guard.banner_message =
+                Some((format!("Revirtiendo snapshot {}...", snapshot.id), false));
+        }
+
+        let adapter = Arc::clone(&self.adapter);
+        let optimizer = Arc::clone(&self.optimizer);
+        let bridge = Arc::clone(&self.bridge);
+
+        thread::spawn(move || {
+            let outcome = optimizer.rollback_snapshot(adapter.as_ref(), &snapshot, &current);
+            let refreshed = adapter.read_system_state().ok();
+
+            if let Ok(mut guard) = bridge.lock() {
+                guard.applying_changes = false;
+                if let Some(new_state) = refreshed {
+                    guard.system_state = Some(new_state);
+                }
+                match outcome {
+                    Ok(report) => {
+                        if report.succeeded {
+                            guard.banner_message = Some((
+                                format!("Snapshot {} restaurado correctamente.", snapshot.id),
+                                false,
+                            ));
+                        } else {
+                            guard.banner_message = Some((
+                                format!("Error al revertir snapshot: {}", report.stderr.trim()),
+                                true,
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        guard.banner_message = Some((format!("Error en rollback: {err}"), true));
                     }
                 }
-                self.refresh_profile_diff();
             }
-            Err(err) => {
-                if let Ok(mut guard) = self.bridge.lock() {
-                    guard.banner_message = Some((format!("Error en rollback: {err}"), true));
-                }
-            }
-        }
+        });
         cx.notify();
     }
 
     fn start_single_test(&mut self, kind: TestKind, cx: &mut Context<Self>) {
         let bridge = Arc::clone(&self.bridge);
         let cancel = Arc::clone(&self.cancel_flag);
-        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        cancel.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = bridge.lock() {
-            if guard.running_test.is_some() {
+            if guard.active_progress.is_some() {
                 return;
             }
-            guard.running_test = Some(kind);
+            guard.active_progress = Some(TestProgress {
+                kind,
+                percent: 2,
+                stage: "Iniciando prueba...".into(),
+            });
         }
         thread::spawn(move || {
-            let result = benchmarks::run_test(kind, &cancel);
+            let prog_bridge = Arc::clone(&bridge);
+            let result = benchmarks::run_test(kind, &cancel, move |pct, stage| {
+                if let Ok(mut guard) = prog_bridge.lock() {
+                    guard.active_progress = Some(TestProgress {
+                        kind,
+                        percent: pct,
+                        stage: stage.to_string(),
+                    });
+                }
+            });
             if let Ok(mut guard) = bridge.lock() {
                 guard.test_results.insert(kind, result);
-                guard.running_test = None;
+                guard.active_progress = None;
             }
         });
         cx.notify();
@@ -319,31 +429,75 @@ impl HardwareForgeApp {
     fn start_full_suite(&mut self, cx: &mut Context<Self>) {
         let bridge = Arc::clone(&self.bridge);
         let cancel = Arc::clone(&self.cancel_flag);
-        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        cancel.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = bridge.lock() {
-            if guard.running_test.is_some() || guard.suite_running {
+            if guard.active_progress.is_some() || guard.suite_running {
                 return;
             }
             guard.suite_running = true;
         }
         thread::spawn(move || {
             for kind in TestKind::ALL {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 if let Ok(mut guard) = bridge.lock() {
-                    guard.running_test = Some(kind);
+                    guard.active_progress = Some(TestProgress {
+                        kind,
+                        percent: 2,
+                        stage: "Preparando...".into(),
+                    });
                 }
-                let result = benchmarks::run_test(kind, &cancel);
+                let prog_bridge = Arc::clone(&bridge);
+                let result = benchmarks::run_test(kind, &cancel, move |pct, stage| {
+                    if let Ok(mut guard) = prog_bridge.lock() {
+                        guard.active_progress = Some(TestProgress {
+                            kind,
+                            percent: pct,
+                            stage: stage.to_string(),
+                        });
+                    }
+                });
                 if let Ok(mut guard) = bridge.lock() {
                     guard.test_results.insert(kind, result);
                 }
             }
             if let Ok(mut guard) = bridge.lock() {
-                guard.running_test = None;
+                guard.active_progress = None;
                 guard.suite_running = false;
             }
         });
+        cx.notify();
+    }
+
+    fn cancel_tests(&mut self, cx: &mut Context<Self>) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.bridge.lock()
+            && let Some(prog) = &mut guard.active_progress
+        {
+            prog.stage = "Cancelando...".into();
+        }
+        cx.notify();
+    }
+
+    fn export_report(&mut self, cx: &mut Context<Self>) {
+        let (hw, results) = match self.bridge.lock() {
+            Ok(g) => (g.latest_hardware.clone(), g.test_results.clone()),
+            Err(_) => return,
+        };
+        match benchmarks::export_report_markdown(hw.as_ref(), &results) {
+            Ok(path) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message =
+                        Some((format!("Reporte exportado en: {}", path.display()), false));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((format!("Error exportando reporte: {err}"), true));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -470,7 +624,7 @@ impl HardwareForgeApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
                         if tab == ActiveTab::Profiles || tab == ActiveTab::Snapshots {
-                            this.refresh_profile_diff();
+                            this.request_system_refresh(cx);
                         }
                         cx.notify();
                     }))
@@ -545,6 +699,7 @@ impl HardwareForgeApp {
 
         div()
             .w(px(236.))
+            .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
@@ -561,25 +716,38 @@ impl HardwareForgeApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .px(px(4.))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(2.))
                             .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("HardwareForge"),
+                                img(Arc::clone(&self.logo_image))
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .rounded(px(7.)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!(
-                                        "{} · v{}",
-                                        self.adapter.platform().label(),
-                                        CURRENT_VERSION
-                                    )),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("HardwareForge"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!(
+                                                "{} · v{}",
+                                                self.adapter.platform().label(),
+                                                CURRENT_VERSION
+                                            )),
+                                    ),
                             ),
                     )
                     .child(health_block)
@@ -637,14 +805,17 @@ impl HardwareForgeApp {
                             .flex()
                             .flex_row()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(format!("{} ({})", disk.mount_point, disk.name)),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child(format!(
@@ -678,6 +849,7 @@ impl HardwareForgeApp {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap(px(20.))
             .child(
                 div()
@@ -685,8 +857,11 @@ impl HardwareForgeApp {
                     .flex_row()
                     .justify_between()
                     .items_end()
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -713,6 +888,7 @@ impl HardwareForgeApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_SECONDARY))
                             .child(format!("Temperatura máx.: {temp_label}")),
@@ -727,6 +903,7 @@ impl HardwareForgeApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -774,6 +951,7 @@ impl HardwareForgeApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -824,7 +1002,7 @@ impl HardwareForgeApp {
                             ),
                     ),
             )
-            // Asymmetric operational ledger: Hardware inventory + Storage/Network
+            // Operational ledger: Hardware inventory + Storage/Network
             .child(
                 div()
                     .flex()
@@ -833,6 +1011,7 @@ impl HardwareForgeApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
@@ -871,6 +1050,7 @@ impl HardwareForgeApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -895,23 +1075,23 @@ impl HardwareForgeApp {
     fn render_tests(
         &self,
         results: &HashMap<TestKind, TestResult>,
-        running: Option<TestKind>,
+        progress: &Option<TestProgress>,
         suite_running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let any_running = progress.is_some() || suite_running;
         let mut rows = div().flex().flex_col().gap(px(10.));
 
         for kind in TestKind::ALL {
-            let is_running = running == Some(kind);
+            let active_prog = progress.as_ref().filter(|p| p.kind == kind);
+            let is_running = active_prog.is_some();
             let res = results.get(&kind);
 
             rows = rows.child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.))
+                    .flex_col()
+                    .gap(px(8.))
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(rgb(theme::BG_PANEL))
@@ -923,76 +1103,102 @@ impl HardwareForgeApp {
                     })
                     .child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(kind.title()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(match res {
-                                        Some(r) => r.details.clone(),
-                                        None => kind.subtitle().to_string(),
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.))
-                            .when_some(res, |el, r| {
-                                el.child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(r.primary_metric.clone()),
-                                )
-                                .child(components::status_pill(r.status))
-                            })
+                            .justify_between()
+                            .gap(px(16.))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("run-test-{kind:?}")))
-                                    .px(px(12.))
-                                    .py(px(7.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .bg(rgb(theme::BG_CONTROL))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER_HAIRLINE))
-                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.start_single_test(kind, cx);
-                                    }))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(kind.title()),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(if is_running {
-                                                "Probando..."
+                                            .text_color(if is_running {
+                                                rgb(theme::ACCENT_CYAN)
                                             } else {
-                                                "Ejecutar"
+                                                rgb(theme::TEXT_SECONDARY)
+                                            })
+                                            .child(match active_prog {
+                                                Some(p) => {
+                                                    format!("{} ({}%)", p.stage, p.percent)
+                                                }
+                                                None => match res {
+                                                    Some(r) => r.details.clone(),
+                                                    None => kind.subtitle().to_string(),
+                                                },
                                             }),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .when_some(res, |el, r| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(r.primary_metric.clone()),
+                                        )
+                                        .child(components::status_pill(r.status))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("run-test-{kind:?}")))
+                                            .px(px(12.))
+                                            .py(px(7.))
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .bg(rgb(theme::BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_single_test(kind, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                                    .child(if is_running {
+                                                        "Probando..."
+                                                    } else {
+                                                        "Ejecutar"
+                                                    }),
+                                            ),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when_some(active_prog, |el, p| {
+                        el.child(components::progress_bar(
+                            p.percent as f32,
+                            rgb(theme::ACCENT_CYAN),
+                        ))
+                    }),
             );
         }
 
         div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap(px(18.))
             .child(
                 div()
@@ -1000,8 +1206,11 @@ impl HardwareForgeApp {
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(3.))
@@ -1016,68 +1225,130 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Verifica estabilidad real de CPU, RAM, Disco, Red y Temporizador."),
+                                    .child("Verifica estabilidad real de CPU, RAM, Disco, Red y Temporizador sin bloquear la ventana."),
                             ),
                     )
                     .child(
                         div()
-                            .id("run-full-suite")
-                            .px(px(16.))
-                            .py(px(9.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(rgb(theme::ACCENT_CYAN_BG))
-                            .border_1()
-                            .border_color(rgb(theme::ACCENT_CYAN))
-                            .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_full_suite(cx);
-                            }))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .when(any_running, |el| {
+                                el.child(
+                                    div()
+                                        .id("cancel-tests-btn")
+                                        .px(px(14.))
+                                        .py(px(9.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(rgb(0x2F1215))
+                                        .border_1()
+                                        .border_color(rgb(theme::STATUS_FAIL))
+                                        .hover(|s| s.bg(rgb(0x45191E)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_tests(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::STATUS_FAIL))
+                                                .child("Cancelar"),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(if suite_running {
-                                        "Ejecutando suite completa..."
-                                    } else {
-                                        "Ejecutar suite completa"
-                                    }),
+                                    .id("export-report-btn")
+                                    .px(px(13.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_report(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("Exportar .md"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("run-full-suite")
+                                    .px(px(16.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::ACCENT_CYAN_BG))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT_CYAN))
+                                    .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_full_suite(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(if suite_running {
+                                                "Ejecutando suite..."
+                                            } else {
+                                                "Ejecutar suite completa"
+                                            }),
+                                    ),
                             ),
                     ),
             )
             .child(rows)
     }
 
-    fn render_profiles(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut profile_selector = div().flex().flex_row().gap(px(12.));
-        for profile in ProfileKind::ALL {
-            let active = self.config.active_profile == profile;
-            profile_selector = profile_selector.child(
+    fn render_profile_card(
+        &self,
+        profile: ProfileKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.config.active_profile == profile;
+        div()
+            .id(SharedString::from(format!("prof-{profile:?}")))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(if active {
+                rgb(theme::BG_CONTROL)
+            } else {
+                rgb(theme::BG_PANEL)
+            })
+            .border_1()
+            .border_color(if active {
+                rgb(theme::ACCENT_CYAN)
+            } else {
+                rgb(theme::BORDER_HAIRLINE)
+            })
+            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_profile(profile, cx);
+            }))
+            .child(
                 div()
-                    .id(SharedString::from(format!("prof-{profile:?}")))
-                    .flex_1()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .bg(if active {
-                        rgb(theme::BG_CONTROL)
-                    } else {
-                        rgb(theme::BG_PANEL)
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        rgb(theme::ACCENT_CYAN)
-                    } else {
-                        rgb(theme::BORDER_HAIRLINE)
-                    })
-                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_profile(profile, cx);
-                    }))
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
                     .child(
                         div()
                             .text_size(px(14.))
@@ -1089,145 +1360,216 @@ impl HardwareForgeApp {
                             })
                             .child(profile.title()),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(profile.description()),
-                    ),
-            );
-        }
-
-        let mut rec_rows = div().flex().flex_col();
-        for rec in &self.recommendations {
-            let key = rec.key;
-            let checked = self.selected_keys.contains(&key);
-            rec_rows = rec_rows.child(
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .bg(rgb(theme::ACCENT_CYAN_BG))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ACCENT_CYAN))
+                                .child("ACTIVO"),
+                        )
+                    }),
+            )
+            .child(
                 div()
-                    .id(SharedString::from(format!("rec-{key:?}")))
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(profile.description()),
+            )
+    }
+
+    fn render_profiles(
+        &self,
+        system_state: &Option<SystemSettingsState>,
+        system_loading: bool,
+        applying: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // 2x2 grid so all 4 profiles have generous room and never clip on any DPI.
+        let profile_grid = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .gap(px(10.))
+            .child(
+                div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.))
-                    .py(px(11.))
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(rgb(theme::BORDER_HAIRLINE))
-                    .when(!rec.already_optimal, |el| {
-                        el.cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::BG_CONTROL)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_recommendation(key, cx);
-                            }))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .w(px(16.))
-                                    .h(px(16.))
-                                    .rounded(px(3.))
-                                    .border_1()
-                                    .border_color(if rec.already_optimal {
-                                        rgb(theme::STATUS_PASS)
-                                    } else if checked {
-                                        rgb(theme::ACCENT_CYAN)
-                                    } else {
-                                        rgb(theme::TEXT_MUTED)
-                                    })
-                                    .bg(if rec.already_optimal {
-                                        rgb(0x0D2B22)
-                                    } else if checked {
-                                        rgb(theme::ACCENT_CYAN_BG)
-                                    } else {
-                                        rgb(theme::BG_CANVAS)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .gap(px(8.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child(rec.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(theme::TEXT_MUTED))
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        rec.category,
-                                                        rec.impact.label()
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child(rec.rationale.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(rec.current_value.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("->"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if rec.already_optimal {
-                                        rgb(theme::STATUS_PASS)
-                                    } else {
-                                        rgb(theme::ACCENT_CYAN)
-                                    })
-                                    .child(rec.recommended_value.clone()),
-                            )
-                            .when(rec.already_optimal, |el| {
-                                el.child(components::status_pill(HealthStatus::Pass))
-                            }),
-                    ),
+                    .min_w_0()
+                    .gap(px(10.))
+                    .child(self.render_profile_card(ProfileKind::LightOffice, cx))
+                    .child(self.render_profile_card(ProfileKind::HeavyOffice, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .child(self.render_profile_card(ProfileKind::Developer, cx))
+                    .child(self.render_profile_card(ProfileKind::Gamer, cx)),
             );
-        }
 
-        let plan = self.current_plan();
+        let recommendations = self.evaluate_current(system_state);
+        let plan = self.build_plan_for(system_state, &recommendations);
         let selected_count = plan.commands.len();
+
+        let mut rec_rows = div().flex().flex_col().min_w_0();
+        if recommendations.is_empty() {
+            rec_rows = rec_rows.child(
+                div()
+                    .p(px(16.))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(if system_loading {
+                        "Analizando configuración actual del sistema en segundo plano..."
+                    } else {
+                        "No se pudo leer el estado actual del sistema."
+                    }),
+            );
+        } else {
+            for rec in &recommendations {
+                let key = rec.key;
+                let checked = self.selected_keys.contains(&key);
+                rec_rows = rec_rows.child(
+                    div()
+                        .id(SharedString::from(format!("rec-{key:?}")))
+                        .flex()
+                        .flex_row()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(14.))
+                        .py(px(11.))
+                        .px(px(14.))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .when(!rec.already_optimal, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme::BG_CONTROL)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_recommendation(key, cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.))
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.))
+                                        .border_1()
+                                        .border_color(if rec.already_optimal {
+                                            rgb(theme::STATUS_PASS)
+                                        } else if checked {
+                                            rgb(theme::ACCENT_CYAN)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .bg(if rec.already_optimal {
+                                            rgb(0x0D2B22)
+                                        } else if checked {
+                                            rgb(theme::ACCENT_CYAN_BG)
+                                        } else {
+                                            rgb(theme::BG_CANVAS)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(8.))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                                        .child(rec.title.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(theme::TEXT_MUTED))
+                                                        .child(format!(
+                                                            "{} · {}",
+                                                            rec.category,
+                                                            rec.impact.label()
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                                .child(rec.rationale.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(rec.current_value.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("->"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if rec.already_optimal {
+                                            rgb(theme::STATUS_PASS)
+                                        } else {
+                                            rgb(theme::ACCENT_CYAN)
+                                        })
+                                        .child(rec.recommended_value.clone()),
+                                )
+                                .when(rec.already_optimal, |el| {
+                                    el.child(components::status_pill(HealthStatus::Pass))
+                                }),
+                        ),
+                );
+            }
+        }
 
         let mut cmd_preview = div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap(px(6.))
             .p(px(14.))
             .rounded(px(8.))
@@ -1239,6 +1581,7 @@ impl HardwareForgeApp {
                     .flex()
                     .flex_row()
                     .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -1248,6 +1591,7 @@ impl HardwareForgeApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(if plan.requires_elevation {
                                 rgb(theme::STATUS_WARN)
@@ -1273,6 +1617,7 @@ impl HardwareForgeApp {
             for cmd in &plan.commands {
                 cmd_preview = cmd_preview.child(
                     div()
+                        .min_w_0()
                         .text_size(px(11.))
                         .text_color(rgb(theme::ACCENT_CYAN))
                         .child(format!("$ {}", cmd.command_preview)),
@@ -1283,15 +1628,20 @@ impl HardwareForgeApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .min_w_0()
+            .gap(px(16.))
+            .pb(px(16.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .gap(px(12.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(3.))
@@ -1306,23 +1656,28 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Elegí el perfil de uso, revisá las diferencias reales y aplicá con backup automático."),
+                                    .child(if system_loading {
+                                        "Leyendo configuración actual del sistema..."
+                                    } else {
+                                        "Elegí el perfil de uso, revisá las diferencias reales y aplicá con backup automático."
+                                    }),
                             ),
                     )
                     .child(
                         div()
                             .id("apply-selected-btn")
+                            .flex_shrink_0()
                             .px(px(16.))
                             .py(px(9.))
                             .rounded(px(6.))
                             .cursor_pointer()
-                            .bg(if selected_count > 0 {
+                            .bg(if selected_count > 0 && !applying {
                                 rgb(theme::ACCENT_CYAN_BG)
                             } else {
                                 rgb(theme::BG_CONTROL)
                             })
                             .border_1()
-                            .border_color(if selected_count > 0 {
+                            .border_color(if selected_count > 0 && !applying {
                                 rgb(theme::ACCENT_CYAN)
                             } else {
                                 rgb(theme::BORDER_HAIRLINE)
@@ -1336,7 +1691,9 @@ impl HardwareForgeApp {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(if selected_count > 0 {
+                                    .child(if applying {
+                                        "Aplicando...".to_string()
+                                    } else if selected_count > 0 {
                                         format!("Aplicar {selected_count} cambios (con backup)")
                                     } else {
                                         "Todo óptimo".to_string()
@@ -1344,9 +1701,10 @@ impl HardwareForgeApp {
                             ),
                     ),
             )
-            .child(profile_selector)
+            .child(profile_grid)
             .child(
                 div()
+                    .min_w_0()
                     .rounded(px(8.))
                     .bg(rgb(theme::BG_PANEL))
                     .border_1()
@@ -1356,10 +1714,14 @@ impl HardwareForgeApp {
             .child(cmd_preview)
     }
 
-    fn render_snapshots(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_snapshots(
+        &self,
+        snapshots: &[ConfigSnapshot],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap(px(10.));
 
-        if self.snapshots.is_empty() {
+        if snapshots.is_empty() {
             list = list.child(
                 div()
                     .p(px(20.))
@@ -1372,7 +1734,7 @@ impl HardwareForgeApp {
                     .child("Todavía no hay snapshots guardados. Cada vez que apliques un perfil, HardwareForge guardará automáticamente el estado previo acá para revertir con 1 clic."),
             );
         } else {
-            for snap in &self.snapshots {
+            for snap in snapshots {
                 let snap_clone = snap.clone();
                 list = list.child(
                     div()
@@ -1380,6 +1742,7 @@ impl HardwareForgeApp {
                         .flex_row()
                         .justify_between()
                         .items_center()
+                        .gap(px(12.))
                         .p(px(14.))
                         .rounded(px(8.))
                         .bg(rgb(theme::BG_PANEL))
@@ -1387,6 +1750,8 @@ impl HardwareForgeApp {
                         .border_color(rgb(theme::BORDER_HAIRLINE))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -1415,6 +1780,7 @@ impl HardwareForgeApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("rb-{}", snap.id)))
+                                .flex_shrink_0()
                                 .px(px(14.))
                                 .py(px(8.))
                                 .rounded(px(5.))
@@ -1441,6 +1807,7 @@ impl HardwareForgeApp {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap(px(16.))
             .child(
                 div()
@@ -1479,6 +1846,7 @@ impl HardwareForgeApp {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
             .gap(px(18.))
             .child(
                 div()
@@ -1594,30 +1962,79 @@ impl HardwareForgeApp {
     }
 }
 
+fn spawn_system_state_refresh(
+    adapter: Arc<dyn SystemAdapter>,
+    optimizer: Arc<Optimizer>,
+    bridge: Arc<Mutex<AsyncBridge>>,
+) {
+    thread::spawn(move || {
+        let state = adapter.read_system_state().ok();
+        let snaps = optimizer.list_snapshots().unwrap_or_default();
+        if let Ok(mut guard) = bridge.lock() {
+            if let Some(s) = state {
+                guard.system_state = Some(s);
+            }
+            guard.snapshots = snaps;
+            guard.system_loading = false;
+        }
+    });
+}
+
 impl Render for HardwareForgeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hw, test_results, running_test, suite_running, update_status, available, busy, banner) =
-            match self.bridge.lock() {
-                Ok(g) => (
-                    g.latest_hardware.clone(),
-                    g.test_results.clone(),
-                    g.running_test,
-                    g.suite_running,
-                    g.update_status.clone(),
-                    g.available_update.clone(),
-                    g.updater_busy,
-                    g.banner_message.clone(),
-                ),
-                Err(_) => (None, HashMap::new(), None, false, None, None, false, None),
-            };
+        let (
+            hw,
+            system_state,
+            system_loading,
+            applying,
+            snapshots,
+            test_results,
+            active_progress,
+            suite_running,
+            update_status,
+            available,
+            busy,
+            banner,
+        ) = match self.bridge.lock() {
+            Ok(g) => (
+                g.latest_hardware.clone(),
+                g.system_state.clone(),
+                g.system_loading,
+                g.applying_changes,
+                g.snapshots.clone(),
+                g.test_results.clone(),
+                g.active_progress.clone(),
+                g.suite_running,
+                g.update_status.clone(),
+                g.available_update.clone(),
+                g.updater_busy,
+                g.banner_message.clone(),
+            ),
+            Err(_) => (
+                None,
+                None,
+                false,
+                false,
+                Vec::new(),
+                HashMap::new(),
+                None,
+                false,
+                None,
+                None,
+                false,
+                None,
+            ),
+        };
 
         let content = match self.active_tab {
             ActiveTab::Dashboard => self.render_dashboard(&hw).into_any_element(),
             ActiveTab::Tests => self
-                .render_tests(&test_results, running_test, suite_running, cx)
+                .render_tests(&test_results, &active_progress, suite_running, cx)
                 .into_any_element(),
-            ActiveTab::Profiles => self.render_profiles(cx).into_any_element(),
-            ActiveTab::Snapshots => self.render_snapshots(cx).into_any_element(),
+            ActiveTab::Profiles => self
+                .render_profiles(&system_state, system_loading, applying, cx)
+                .into_any_element(),
+            ActiveTab::Snapshots => self.render_snapshots(&snapshots, cx).into_any_element(),
             ActiveTab::Settings => self
                 .render_settings(&update_status, &available, busy, cx)
                 .into_any_element(),
@@ -1627,6 +2044,8 @@ impl Render for HardwareForgeApp {
             .flex()
             .flex_row()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .bg(rgb(theme::BG_CANVAS))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .child(self.render_rail(&hw, available.is_some(), cx))
@@ -1634,6 +2053,8 @@ impl Render for HardwareForgeApp {
                 div()
                     .id("main-scroll-workspace")
                     .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .h_full()
                     .overflow_y_scroll()
                     .p(px(24.))
@@ -1665,7 +2086,7 @@ impl Render for HardwareForgeApp {
 /// Launches the native GPUI desktop window for HardwareForge.
 pub fn run_gui() {
     gpui::Application::new().run(|cx: &mut App| {
-        let bounds = gpui::Bounds::centered(None, gpui::size(px(1180.), px(780.)), cx);
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(1220.), px(820.)), cx);
         let _ = cx.open_window(
             gpui::WindowOptions {
                 window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),

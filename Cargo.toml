@@ -1,10 +1,11 @@
 [package]
 name = "hardware-forge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Cross-platform hardware diagnostics, system stress testing, and performance profile optimizer built with Rust and GPUI."
 license = "MIT"
 repository = "https://github.com/martinkluck/hardware-forge"
+build = "build.rs"
 
 [dependencies]
 # GPU-accelerated native desktop UI (Zed's GPUI)
@@ -32,6 +33,9 @@ thiserror = "2.0"
 
 [dev-dependencies]
 tempfile = "3.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3
