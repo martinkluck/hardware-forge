@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "New semantic version (e.g. 0.2.0) — updates Cargo.toml and creates tag v<version>"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-tag:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bump Cargo.toml version and push tag
+        id: tag
+        shell: bash
+        run: |
+          VER="${{ inputs.version }}"
+          VER="${VER#v}"
+          sed -i "s/^version = \".*\"/version = \"${VER}\"/" Cargo.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml
+          git commit -m "chore(release): v${VER}" || true
+          git tag -f "v${VER}"
+          git push origin main --follow-tags
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [prepare-tag]
+    if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: hardware-forge-macos-arm64
+            archive_name: hardware-forge-macos-arm64.tar.gz
+            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_name: hardware-forge-macos-x86_64
+            archive_name: hardware-forge-macos-x86_64.tar.gz
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: hardware-forge-windows-x86_64.exe
+            archive_name: hardware-forge-windows-x86_64.zip
+            ext: ".exe"
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-tag.outputs.tag || github.ref }}
+
+      - name: Ensure Metal Toolchain on macOS
+        if: runner.os == 'macOS'
+        run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package macOS artifacts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/hardware-forge" "dist/${{ matrix.asset_name }}"
+          chmod +x "dist/${{ matrix.asset_name }}"
+          tar -czf "dist/${{ matrix.archive_name }}" -C "target/${{ matrix.target }}/release" hardware-forge
+
+      - name: Package Windows artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/hardware-forge.exe" "dist/${{ matrix.asset_name }}"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/hardware-forge.exe" -DestinationPath "dist/${{ matrix.archive_name }}"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/*
+
+  publish-release:
+    needs: [prepare-tag, build]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum hardware-forge-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-tag.outputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-assets/*

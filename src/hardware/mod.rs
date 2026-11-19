@@ -1,0 +1,327 @@
+//! Live hardware telemetry and system health scoring.
+//!
+//! Uses `sysinfo` to sample CPU, memory, disks, networks, and thermal sensors
+//! without blocking the GPUI render loop, maintaining bounded ring buffers for
+//! smooth real-time sparklines.
+
+use crate::platform::{HardwareExtras, PlatformKind};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use sysinfo::{Components, Disks, Networks, System};
+
+/// Maximum number of historical samples retained for live telemetry charts.
+pub const HISTORY_CAPACITY: usize = 60;
+
+/// High-level health verdict for a hardware subsystem or test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HealthStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl HealthStatus {
+    /// Short Spanish badge label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "ÓPTIMO",
+            Self::Warn => "ATENCIÓN",
+            Self::Fail => "CRÍTICO",
+        }
+    }
+}
+
+/// Summary of a mounted storage volume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskSnapshot {
+    pub name: String,
+    pub mount_point: String,
+    pub total_gb: f64,
+    pub available_gb: f64,
+    pub used_percent: f32,
+}
+
+/// Summary of an active network interface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    pub name: String,
+    pub rx_kb_per_sec: f64,
+    pub tx_kb_per_sec: f64,
+    pub total_rx_mb: f64,
+    pub total_tx_mb: f64,
+}
+
+/// Immutable telemetry snapshot consumed by the GPUI views.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareSnapshot {
+    pub hostname: String,
+    pub os_name: String,
+    pub os_version: String,
+    pub platform: PlatformKind,
+    pub cpu_brand: String,
+    pub physical_cores: usize,
+    pub logical_cores: usize,
+    pub cpu_usage_percent: f32,
+    pub cpu_frequency_mhz: u64,
+    pub per_core_usage: Vec<f32>,
+    pub ram_total_gb: f64,
+    pub ram_used_gb: f64,
+    pub ram_usage_percent: f32,
+    pub swap_used_gb: f64,
+    pub max_temp_celsius: Option<f32>,
+    pub disks: Vec<DiskSnapshot>,
+    pub networks: Vec<NetworkSnapshot>,
+    pub extras: HardwareExtras,
+    pub cpu_history: Vec<f32>,
+    pub ram_history: Vec<f32>,
+    pub health_score: u8,
+    pub health_status: HealthStatus,
+    pub health_notes: Vec<String>,
+}
+
+/// Stateful collector that refreshes OS telemetry incrementally.
+pub struct TelemetryCollector {
+    system: System,
+    disks: Disks,
+    networks: Networks,
+    components: Components,
+    extras: HardwareExtras,
+    cpu_history: VecDeque<f32>,
+    ram_history: VecDeque<f32>,
+}
+
+impl TelemetryCollector {
+    /// Initializes collectors and captures a baseline sample.
+    pub fn new(extras: HardwareExtras) -> Self {
+        let mut system = System::new_all().expect("sysinfo System initialization");
+        system.refresh_all();
+        let disks = Disks::new_with_refreshed_list().expect("sysinfo Disks initialization");
+        let networks =
+            Networks::new_with_refreshed_list().expect("sysinfo Networks initialization");
+        let components =
+            Components::new_with_refreshed_list().expect("sysinfo Components initialization");
+
+        Self {
+            system,
+            disks,
+            networks,
+            components,
+            extras,
+            cpu_history: VecDeque::with_capacity(HISTORY_CAPACITY),
+            ram_history: VecDeque::with_capacity(HISTORY_CAPACITY),
+        }
+    }
+
+    /// Samples current hardware metrics and returns an immutable [`HardwareSnapshot`].
+    pub fn sample(&mut self) -> HardwareSnapshot {
+        self.system.refresh_cpu_all();
+        self.system.refresh_memory();
+        self.disks.refresh(true);
+        self.networks.refresh(true);
+        self.components.refresh(true);
+
+        let cpu_usage = self.system.global_cpu_usage();
+        let per_core: Vec<f32> = self.system.cpus().iter().map(|c| c.usage()).collect();
+        let cpu_brand = self
+            .system
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "CPU Desconocida".to_string());
+        let cpu_freq = self
+            .system
+            .cpus()
+            .first()
+            .map(|c| c.frequency())
+            .unwrap_or(0);
+
+        let total_mem_bytes = self.system.total_memory().max(1);
+        let used_mem_bytes = self.system.used_memory();
+        let ram_total_gb = bytes_to_gb(total_mem_bytes);
+        let ram_used_gb = bytes_to_gb(used_mem_bytes);
+        let ram_usage_percent = ((used_mem_bytes as f64 / total_mem_bytes as f64) * 100.0) as f32;
+        let swap_used_gb = bytes_to_gb(self.system.used_swap());
+
+        push_bounded(&mut self.cpu_history, cpu_usage);
+        push_bounded(&mut self.ram_history, ram_usage_percent);
+
+        let max_temp_celsius = self
+            .components
+            .iter()
+            .filter_map(|c| c.temperature())
+            .filter(|t| *t > 10.0 && *t < 130.0)
+            .reduce(f32::max);
+
+        let disks: Vec<DiskSnapshot> = self
+            .disks
+            .iter()
+            .filter(|d| d.total_space() > 1_000_000_000)
+            .map(|d| {
+                let total = d.total_space().max(1);
+                let avail = d.available_space();
+                let used = total.saturating_sub(avail);
+                DiskSnapshot {
+                    name: d.name().to_string_lossy().to_string(),
+                    mount_point: d.mount_point().to_string_lossy().to_string(),
+                    total_gb: bytes_to_gb(total),
+                    available_gb: bytes_to_gb(avail),
+                    used_percent: ((used as f64 / total as f64) * 100.0) as f32,
+                }
+            })
+            .collect();
+
+        let networks: Vec<NetworkSnapshot> = self
+            .networks
+            .iter()
+            .filter(|(name, data)| {
+                let name_str = name.to_string_lossy();
+                !name_str.starts_with("lo")
+                    && (data.total_received() > 0 || data.total_transmitted() > 0)
+            })
+            .take(4)
+            .map(|(name, data)| NetworkSnapshot {
+                name: name.to_string_lossy().into_owned(),
+                rx_kb_per_sec: data.received() as f64 / 1024.0,
+                tx_kb_per_sec: data.transmitted() as f64 / 1024.0,
+                total_rx_mb: data.total_received() as f64 / (1024.0 * 1024.0),
+                total_tx_mb: data.total_transmitted() as f64 / (1024.0 * 1024.0),
+            })
+            .collect();
+
+        let (health_score, health_status, health_notes) =
+            compute_health_score(ram_usage_percent, max_temp_celsius, &disks);
+
+        HardwareSnapshot {
+            hostname: System::host_name().unwrap_or_else(|_| "Equipo local".into()),
+            os_name: System::name().unwrap_or_else(|_| PlatformKind::current().label().into()),
+            os_version: System::os_version().unwrap_or_else(|_| "Desconocida".into()),
+            platform: PlatformKind::current(),
+            cpu_brand,
+            physical_cores: System::physical_core_count().unwrap_or(per_core.len()),
+            logical_cores: per_core.len(),
+            cpu_usage_percent: cpu_usage,
+            cpu_frequency_mhz: cpu_freq,
+            per_core_usage: per_core,
+            ram_total_gb,
+            ram_used_gb,
+            ram_usage_percent,
+            swap_used_gb,
+            max_temp_celsius,
+            disks,
+            networks,
+            extras: self.extras.clone(),
+            cpu_history: self.cpu_history.iter().copied().collect(),
+            ram_history: self.ram_history.iter().copied().collect(),
+            health_score,
+            health_status,
+            health_notes,
+        }
+    }
+}
+
+/// Computes a transparent 0–100 hardware health score from live metrics.
+pub fn compute_health_score(
+    ram_usage_percent: f32,
+    max_temp_celsius: Option<f32>,
+    disks: &[DiskSnapshot],
+) -> (u8, HealthStatus, Vec<String>) {
+    let mut score: i32 = 100;
+    let mut notes = Vec::new();
+
+    if ram_usage_percent > 90.0 {
+        score -= 22;
+        notes.push("Presión crítica de memoria RAM (>90%).".to_string());
+    } else if ram_usage_percent > 80.0 {
+        score -= 10;
+        notes.push("Uso elevado de memoria RAM (>80%).".to_string());
+    }
+
+    if let Some(temp) = max_temp_celsius {
+        if temp >= 92.0 {
+            score -= 25;
+            notes.push(format!(
+                "Temperatura elevada ({temp:.1}°C): posible thermal throttling."
+            ));
+        } else if temp >= 82.0 {
+            score -= 10;
+            notes.push(format!("Temperatura tibia bajo carga ({temp:.1}°C)."));
+        }
+    }
+
+    for disk in disks {
+        if disk.used_percent >= 92.0 {
+            score -= 18;
+            notes.push(format!(
+                "Disco {} casi lleno ({:.0}% ocupado): degrada rendimiento de SSD.",
+                disk.mount_point, disk.used_percent
+            ));
+        } else if disk.used_percent >= 85.0 {
+            score -= 8;
+            notes.push(format!(
+                "Poco espacio libre en {} ({:.1} GB disponibles).",
+                disk.mount_point, disk.available_gb
+            ));
+        }
+    }
+
+    if notes.is_empty() {
+        notes.push("Todos los subsistemas monitoreados operan dentro de rangos nominales.".into());
+    }
+
+    let clamped = score.clamp(0, 100) as u8;
+    let status = if clamped >= 85 {
+        HealthStatus::Pass
+    } else if clamped >= 65 {
+        HealthStatus::Warn
+    } else {
+        HealthStatus::Fail
+    };
+
+    (clamped, status, notes)
+}
+
+fn push_bounded(buf: &mut VecDeque<f32>, val: f32) {
+    if buf.len() >= HISTORY_CAPACITY {
+        buf.pop_front();
+    }
+    buf.push_back(val.clamp(0.0, 100.0));
+}
+
+fn bytes_to_gb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_score_penalizes_high_temp_and_full_disk() {
+        let disks = vec![DiskSnapshot {
+            name: "disk0".into(),
+            mount_point: "/".into(),
+            total_gb: 500.0,
+            available_gb: 20.0,
+            used_percent: 96.0,
+        }];
+        let (score, status, notes) = compute_health_score(55.0, Some(95.0), &disks);
+        assert!(score < 65);
+        assert_eq!(status, HealthStatus::Fail);
+        assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn health_score_is_optimal_under_normal_load() {
+        let disks = vec![DiskSnapshot {
+            name: "disk0".into(),
+            mount_point: "/".into(),
+            total_gb: 500.0,
+            available_gb: 280.0,
+            used_percent: 44.0,
+        }];
+        let (score, status, _) = compute_health_score(42.0, Some(52.0), &disks);
+        assert_eq!(score, 100);
+        assert_eq!(status, HealthStatus::Pass);
+    }
+}

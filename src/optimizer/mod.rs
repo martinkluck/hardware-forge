@@ -1,0 +1,191 @@
+//! Safe optimization applier and JSON snapshot store for 1-click rollback.
+//!
+//! Every optimization batch saves a complete pre-change [`ConfigSnapshot`] to
+//! disk before invoking [`SystemAdapter::execute_plan`], ensuring the user can
+//! always revert their machine to its exact prior state.
+
+use crate::platform::{
+    ExecutionPlan, ExecutionReport, SettingChange, SettingKey, SystemAdapter, SystemSettingsState,
+};
+use crate::profiles::ProfileKind;
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Persisted backup of OS settings captured immediately prior to applying changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub profile_label: String,
+    pub applied_keys: Vec<SettingKey>,
+    pub previous_state: SystemSettingsState,
+}
+
+/// Manages snapshot storage, plan execution, and 1-click rollback.
+pub struct Optimizer {
+    snapshots_dir: PathBuf,
+}
+
+impl Optimizer {
+    /// Creates an optimizer storing snapshots under the platform's app data dir.
+    pub fn default_store() -> Self {
+        let base = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("HardwareForge")
+            .join("snapshots");
+        Self {
+            snapshots_dir: base,
+        }
+    }
+
+    /// Creates an optimizer rooted at a custom directory (used in tests).
+    pub fn with_dir(snapshots_dir: PathBuf) -> Self {
+        Self { snapshots_dir }
+    }
+
+    /// Returns the path where rollback snapshots are persisted.
+    pub fn snapshots_dir(&self) -> &Path {
+        &self.snapshots_dir
+    }
+
+    /// Lists all saved snapshots ordered from newest to oldest.
+    pub fn list_snapshots(&self) -> Result<Vec<ConfigSnapshot>> {
+        if !self.snapshots_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&self.snapshots_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Ok(content) = fs::read_to_string(&path)
+                && let Ok(snap) = serde_json::from_str::<ConfigSnapshot>(&content)
+            {
+                items.push(snap);
+            }
+        }
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(items)
+    }
+
+    /// Builds a preview [`ExecutionPlan`] without mutating the OS.
+    pub fn preview_plan(
+        &self,
+        adapter: &dyn SystemAdapter,
+        changes: &[SettingChange],
+    ) -> ExecutionPlan {
+        adapter.build_apply_plan(changes)
+    }
+
+    /// Saves a rollback snapshot and applies `changes` via `adapter`.
+    pub fn apply_changes(
+        &self,
+        adapter: &dyn SystemAdapter,
+        profile: ProfileKind,
+        previous_state: &SystemSettingsState,
+        changes: &[SettingChange],
+    ) -> Result<(ConfigSnapshot, ExecutionReport)> {
+        fs::create_dir_all(&self.snapshots_dir)
+            .with_context(|| "No se pudo crear el directorio de snapshots")?;
+
+        let now = Utc::now();
+        let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S"), profile.slug());
+        let snapshot = ConfigSnapshot {
+            id: id.clone(),
+            created_at: now,
+            profile_label: profile.title().to_string(),
+            applied_keys: changes.iter().map(|c| c.key).collect(),
+            previous_state: previous_state.clone(),
+        };
+
+        let snapshot_path = self.snapshots_dir.join(format!("{id}.json"));
+        let json = serde_json::to_string_pretty(&snapshot)?;
+        fs::write(&snapshot_path, json).with_context(|| {
+            format!("No se pudo guardar snapshot en {}", snapshot_path.display())
+        })?;
+
+        let plan = adapter.build_apply_plan(changes);
+        let report = adapter.execute_plan(&plan)?;
+        Ok((snapshot, report))
+    }
+
+    /// Reverts the settings touched by `snapshot` back to `snapshot.previous_state`.
+    pub fn rollback_snapshot(
+        &self,
+        adapter: &dyn SystemAdapter,
+        snapshot: &ConfigSnapshot,
+        current_state: &SystemSettingsState,
+    ) -> Result<ExecutionReport> {
+        let restore_changes: Vec<SettingChange> = snapshot
+            .applied_keys
+            .iter()
+            .map(|&key| {
+                snapshot
+                    .previous_state
+                    .change_to_restore(key, current_state.value_of(key))
+            })
+            .collect();
+
+        let plan = adapter.build_apply_plan(&restore_changes);
+        adapter.execute_plan(&plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::PlatformKind;
+    use crate::platform::fake::FakeSystemAdapter;
+    use crate::profiles::evaluate_profile;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_and_rollback_restores_exact_previous_state() {
+        let initial = SystemSettingsState {
+            platform: PlatformKind::Windows,
+            primary_network_service: "Ethernet".into(),
+            power_mode: "balanced".into(),
+            ac_sleep_minutes: 15,
+            dns_servers: "system".into(),
+            network_power_saving: "enabled".into(),
+            network_low_latency: "default".into(),
+            game_mode: "disabled".into(),
+            foreground_priority: "balanced".into(),
+        };
+
+        let adapter = FakeSystemAdapter::new(initial.clone());
+        let temp = TempDir::new().expect("temp dir");
+        let optimizer = Optimizer::with_dir(temp.path().to_path_buf());
+
+        let recs = evaluate_profile(ProfileKind::Gamer, &initial);
+        let changes: Vec<_> = recs
+            .iter()
+            .filter(|r| !r.already_optimal)
+            .map(|r| r.to_change(&initial.primary_network_service))
+            .collect();
+
+        let (snapshot, apply_report) = optimizer
+            .apply_changes(&adapter, ProfileKind::Gamer, &initial, &changes)
+            .expect("apply");
+        assert!(apply_report.succeeded);
+        assert_eq!(
+            adapter.read_system_state().unwrap().power_mode,
+            "high_performance"
+        );
+
+        let listed = optimizer.list_snapshots().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, snapshot.id);
+
+        let after_apply = adapter.read_system_state().unwrap();
+        let rb_report = optimizer
+            .rollback_snapshot(&adapter, &snapshot, &after_apply)
+            .expect("rollback");
+        assert!(rb_report.succeeded);
+
+        let restored = adapter.read_system_state().unwrap();
+        assert_eq!(restored, initial);
+    }
+}

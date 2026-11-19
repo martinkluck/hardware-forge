@@ -1,0 +1,345 @@
+//! Cross-platform operating system abstraction seam.
+//!
+//! This module defines [`SystemAdapter`], the single seam separating platform-agnostic
+//! profile evaluation, diffing, and rollback logic from OS-specific inspection and
+//! command execution (`macos` and `windows`).
+//!
+//! Keeping this seam narrow allows every profile rule and rollback flow to be tested
+//! deterministically with a fake adapter without mutating the host machine.
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// Operating system family targeted by HardwareForge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlatformKind {
+    MacOs,
+    Windows,
+    Unsupported,
+}
+
+impl PlatformKind {
+    /// Returns the compile-time host platform.
+    pub fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Unsupported
+        }
+    }
+
+    /// Human-readable platform label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Unsupported => "Unsupported OS",
+        }
+    }
+}
+
+/// Identifies a tunable OS setting managed by HardwareForge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SettingKey {
+    /// Active OS power scheme / power mode (e.g., Balanced, High Performance, Low Power).
+    PowerMode,
+    /// Display & system sleep policy while plugged into AC power (minutes, 0 = never).
+    AcSleepMinutes,
+    /// Active DNS resolver list on the primary network interface.
+    DnsServers,
+    /// Network adapter power-saving features (EEE / Wi-Fi power saving).
+    NetworkPowerSaving,
+    /// Low-latency TCP / network responsiveness tuning.
+    NetworkLowLatency,
+    /// OS Game Mode / background throttling reduction for interactive workloads.
+    GameMode,
+    /// Foreground application CPU scheduling priority.
+    ForegroundPriority,
+}
+
+impl SettingKey {
+    /// High-level category used to group recommendations in the UI.
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::PowerMode | Self::AcSleepMinutes => "Energía",
+            Self::DnsServers | Self::NetworkPowerSaving | Self::NetworkLowLatency => "Red",
+            Self::GameMode | Self::ForegroundPriority => "Sistema y CPU",
+        }
+    }
+
+    /// Human-readable title in Spanish for the UI.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::PowerMode => "Plan de energía",
+            Self::AcSleepMinutes => "Suspensión conectado a corriente (AC)",
+            Self::DnsServers => "Servidores DNS primarios",
+            Self::NetworkPowerSaving => "Ahorro de energía en placa de red",
+            Self::NetworkLowLatency => "Baja latencia TCP / Red",
+            Self::GameMode => "Modo de rendimiento interactivo / Game Mode",
+            Self::ForegroundPriority => "Prioridad de aplicaciones en primer plano",
+        }
+    }
+}
+
+/// Snapshot of the current OS tunable settings read from the host machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSettingsState {
+    pub platform: PlatformKind,
+    /// Primary active network interface/service name (e.g. "Wi-Fi", "Ethernet").
+    pub primary_network_service: String,
+    /// Current power mode identifier (`low_power`, `balanced`, `high_performance`).
+    pub power_mode: String,
+    /// Current AC display sleep timeout in minutes (`0` means disabled/never).
+    pub ac_sleep_minutes: u32,
+    /// Current DNS servers (e.g. `"system"` or `"1.1.1.1, 8.8.8.8"`).
+    pub dns_servers: String,
+    /// Whether network power saving is enabled (`enabled` / `disabled`).
+    pub network_power_saving: String,
+    /// Whether low-latency TCP tuning is active (`default` / `optimized`).
+    pub network_low_latency: String,
+    /// Whether OS game/performance mode is enabled (`enabled` / `disabled`).
+    pub game_mode: String,
+    /// Foreground scheduling bias (`balanced` / `foreground`).
+    pub foreground_priority: String,
+}
+
+impl SystemSettingsState {
+    /// Reads the current value of a specific [`SettingKey`] as a normalized string.
+    pub fn value_of(&self, key: SettingKey) -> String {
+        match key {
+            SettingKey::PowerMode => self.power_mode.clone(),
+            SettingKey::AcSleepMinutes => self.ac_sleep_minutes.to_string(),
+            SettingKey::DnsServers => self.dns_servers.clone(),
+            SettingKey::NetworkPowerSaving => self.network_power_saving.clone(),
+            SettingKey::NetworkLowLatency => self.network_low_latency.clone(),
+            SettingKey::GameMode => self.game_mode.clone(),
+            SettingKey::ForegroundPriority => self.foreground_priority.clone(),
+        }
+    }
+
+    /// Produces a [`SettingChange`] representing a rollback to this snapshot's value.
+    pub fn change_to_restore(&self, key: SettingKey, current_value: String) -> SettingChange {
+        SettingChange {
+            key,
+            previous_value: current_value,
+            target_value: self.value_of(key),
+            network_service: self.primary_network_service.clone(),
+        }
+    }
+}
+
+/// A single desired mutation to an OS setting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingChange {
+    pub key: SettingKey,
+    pub previous_value: String,
+    pub target_value: String,
+    pub network_service: String,
+}
+
+/// A single auditable OS command generated for a [`SettingChange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedCommand {
+    pub key: SettingKey,
+    pub description: String,
+    pub command_preview: String,
+    pub requires_elevation: bool,
+}
+
+/// Full execution plan presented to the user before running any OS mutation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionPlan {
+    pub commands: Vec<PlannedCommand>,
+    pub requires_elevation: bool,
+}
+
+/// Result of executing an [`ExecutionPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub applied_count: usize,
+    pub stdout: String,
+    pub stderr: String,
+    pub succeeded: bool,
+}
+
+/// Extra hardware metadata not always exposed uniformly by `sysinfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareExtras {
+    pub gpu_summary: String,
+    pub battery_summary: String,
+    pub disk_health_summary: String,
+    pub ram_details: String,
+}
+
+/// Narrow, deep interface encapsulating all OS-specific inspection and mutation.
+pub trait SystemAdapter: Send + Sync {
+    /// Returns the OS family handled by this adapter.
+    fn platform(&self) -> PlatformKind;
+
+    /// Reads the host's current tunable configuration state.
+    fn read_system_state(&self) -> Result<SystemSettingsState>;
+
+    /// Reads supplementary hardware details (GPU, battery health, SMART status).
+    fn read_hardware_extras(&self) -> HardwareExtras;
+
+    /// Translates desired setting changes into explicit, user-auditable commands.
+    fn build_apply_plan(&self, changes: &[SettingChange]) -> ExecutionPlan;
+
+    /// Executes a previously built plan, prompting for elevation only if required.
+    fn execute_plan(&self, plan: &ExecutionPlan) -> Result<ExecutionReport>;
+}
+
+/// Returns the native [`SystemAdapter`] for the current operating system.
+pub fn native_adapter() -> Box<dyn SystemAdapter> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::MacOsAdapter)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::WindowsAdapter)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Box::new(UnsupportedAdapter)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+struct UnsupportedAdapter;
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+impl SystemAdapter for UnsupportedAdapter {
+    fn platform(&self) -> PlatformKind {
+        PlatformKind::Unsupported
+    }
+
+    fn read_system_state(&self) -> Result<SystemSettingsState> {
+        anyhow::bail!("HardwareForge solo soporta macOS y Windows.")
+    }
+
+    fn read_hardware_extras(&self) -> HardwareExtras {
+        HardwareExtras::default()
+    }
+
+    fn build_apply_plan(&self, _changes: &[SettingChange]) -> ExecutionPlan {
+        ExecutionPlan {
+            commands: Vec::new(),
+            requires_elevation: false,
+        }
+    }
+
+    fn execute_plan(&self, _plan: &ExecutionPlan) -> Result<ExecutionReport> {
+        anyhow::bail!("HardwareForge solo soporta macOS y Windows.")
+    }
+}
+
+/// Deterministic in-memory adapter used by unit and integration tests.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Fake [`SystemAdapter`] that records executed plans and mutates in-memory state.
+    pub struct FakeSystemAdapter {
+        pub state: Mutex<SystemSettingsState>,
+        pub executed_plans: Mutex<Vec<ExecutionPlan>>,
+    }
+
+    impl FakeSystemAdapter {
+        pub fn new(initial: SystemSettingsState) -> Self {
+            Self {
+                state: Mutex::new(initial),
+                executed_plans: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SystemAdapter for FakeSystemAdapter {
+        fn platform(&self) -> PlatformKind {
+            self.state.lock().expect("lock").platform
+        }
+
+        fn read_system_state(&self) -> Result<SystemSettingsState> {
+            Ok(self.state.lock().expect("lock").clone())
+        }
+
+        fn read_hardware_extras(&self) -> HardwareExtras {
+            HardwareExtras {
+                gpu_summary: "Apple M3 Pro (Simulated)".into(),
+                battery_summary: "Normal · 96% · 42 ciclos".into(),
+                disk_health_summary: "SMART Verificado".into(),
+                ram_details: "LPDDR5 Unified".into(),
+            }
+        }
+
+        fn build_apply_plan(&self, changes: &[SettingChange]) -> ExecutionPlan {
+            let commands: Vec<PlannedCommand> = changes
+                .iter()
+                .map(|c| PlannedCommand {
+                    key: c.key,
+                    description: format!("Set {:?} -> {}", c.key, c.target_value),
+                    command_preview: format!("fake-apply {:?} {}", c.key, c.target_value),
+                    requires_elevation: true,
+                })
+                .collect();
+            let requires_elevation = commands.iter().any(|c| c.requires_elevation);
+            ExecutionPlan {
+                commands,
+                requires_elevation,
+            }
+        }
+
+        fn execute_plan(&self, plan: &ExecutionPlan) -> Result<ExecutionReport> {
+            let mut state = self.state.lock().expect("lock");
+            for cmd in &plan.commands {
+                // Parse the synthetic "fake-apply <Key> <value>" command back into state.
+                if let Some(value) = cmd.command_preview.split_whitespace().nth(2) {
+                    match cmd.key {
+                        SettingKey::PowerMode => state.power_mode = value.to_string(),
+                        SettingKey::AcSleepMinutes => {
+                            state.ac_sleep_minutes = value.parse().unwrap_or(state.ac_sleep_minutes)
+                        }
+                        SettingKey::DnsServers => {
+                            state.dns_servers = cmd
+                                .command_preview
+                                .splitn(3, ' ')
+                                .nth(2)
+                                .unwrap_or(value)
+                                .to_string()
+                        }
+                        SettingKey::NetworkPowerSaving => {
+                            state.network_power_saving = value.to_string()
+                        }
+                        SettingKey::NetworkLowLatency => {
+                            state.network_low_latency = value.to_string()
+                        }
+                        SettingKey::GameMode => state.game_mode = value.to_string(),
+                        SettingKey::ForegroundPriority => {
+                            state.foreground_priority = value.to_string()
+                        }
+                    }
+                }
+            }
+            self.executed_plans.lock().expect("lock").push(plan.clone());
+            Ok(ExecutionReport {
+                applied_count: plan.commands.len(),
+                stdout: "ok".into(),
+                stderr: String::new(),
+                succeeded: true,
+            })
+        }
+    }
+}
