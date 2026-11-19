@@ -111,6 +111,52 @@ impl Optimizer {
         Ok((snapshot, report))
     }
 
+    /// Captures a manual baseline snapshot of all managed OS settings without
+    /// modifying the host, so the user can always return to this exact point.
+    pub fn create_manual_snapshot(
+        &self,
+        label: &str,
+        current_state: &SystemSettingsState,
+    ) -> Result<ConfigSnapshot> {
+        fs::create_dir_all(&self.snapshots_dir)
+            .with_context(|| "No se pudo crear el directorio de snapshots")?;
+
+        let now = Utc::now();
+        let id = format!("{}-manual", now.format("%Y%m%d-%H%M%S"));
+        let all_keys = vec![
+            SettingKey::PowerMode,
+            SettingKey::AcSleepMinutes,
+            SettingKey::DnsServers,
+            SettingKey::NetworkPowerSaving,
+            SettingKey::NetworkLowLatency,
+            SettingKey::GameMode,
+            SettingKey::ForegroundPriority,
+        ];
+        let snapshot = ConfigSnapshot {
+            id: id.clone(),
+            created_at: now,
+            profile_label: label.to_string(),
+            applied_keys: all_keys,
+            previous_state: current_state.clone(),
+        };
+
+        let snapshot_path = self.snapshots_dir.join(format!("{id}.json"));
+        fs::write(&snapshot_path, serde_json::to_string_pretty(&snapshot)?).with_context(|| {
+            format!("No se pudo guardar snapshot en {}", snapshot_path.display())
+        })?;
+        Ok(snapshot)
+    }
+
+    /// Deletes a persisted snapshot JSON file by its `id`.
+    pub fn delete_snapshot(&self, id: &str) -> Result<()> {
+        let path = self.snapshots_dir.join(format!("{id}.json"));
+        if path.exists() {
+            fs::remove_file(&path)
+                .with_context(|| format!("No se pudo eliminar {}", path.display()))?;
+        }
+        Ok(())
+    }
+
     /// Reverts the settings touched by `snapshot` back to `snapshot.previous_state`.
     pub fn rollback_snapshot(
         &self,

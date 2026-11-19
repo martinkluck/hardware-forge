@@ -85,6 +85,9 @@ pub struct TestResult {
     pub status: HealthStatus,
     pub primary_metric: String,
     pub details: String,
+    pub what_was_tested: Vec<String>,
+    pub why_verdict: String,
+    pub suggested_action: String,
     pub duration_ms: u128,
 }
 
@@ -156,10 +159,14 @@ where
         0.0
     };
 
-    let (status, details) = if !ok_first || !ok_second {
+    let (status, details, why_verdict, suggested_action) = if !ok_first || !ok_second {
         (
             HealthStatus::Fail,
             "Inconsistencia aritmética detectada durante el cómputo multi-hilo.".to_string(),
+            "Al menos un hilo devolvió un estado inválido durante el cálculo determinístico."
+                .to_string(),
+            "Revisá estabilidad de overclock/undervolt, temperaturas de CPU y corré el test nuevamente."
+                .to_string(),
         )
     } else if drift_pct > 18.0 {
         (
@@ -168,6 +175,12 @@ where
                 "{worker_threads} hilos · Caída de rendimiento de {:.1}% en segunda mitad (posible thermal throttling).",
                 drift_pct
             ),
+            format!(
+                "La fase 2 rindió {:.1}% menos que la fase 1 (umbral de alerta: >18%). Esto suele indicar reducción de frecuencia por temperatura o límite de energía.",
+                drift_pct
+            ),
+            "Verificá ventilación, polvo en disipadores o si estás trabajando con batería en modo ahorro."
+                .to_string(),
         )
     } else {
         (
@@ -176,6 +189,12 @@ where
                 "{worker_threads} hilos estables · Variación entre fases {:.1}% · Sin errores de cálculo.",
                 drift_pct.abs()
             ),
+            format!(
+                "Variación de {:.1}% entre fase 1 y fase 2 (umbral permitido: <=18%) con 0 errores aritméticos.",
+                drift_pct.abs()
+            ),
+            "Sin acciones necesarias: el procesador sostiene la carga de forma estable."
+                .to_string(),
         )
     };
 
@@ -184,6 +203,18 @@ where
         status,
         primary_metric: format!("{mops_per_sec:.1} Mops/s"),
         details,
+        what_was_tested: vec![
+            format!(
+                "Carga multi-hilo simultánea en {worker_threads} de {total_logical} hilos lógicos."
+            ),
+            format!(
+                "Fase 1 ({} ops) vs Fase 2 ({} ops) para detectar thermal throttling.",
+                ops_first, ops_second
+            ),
+            "Verificación de consistencia aritmética en cada lote de 4096 iteraciones.".into(),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -281,21 +312,38 @@ where
 
     let elapsed_s = bw_start.elapsed().as_secs_f64().max(0.001);
     let gb_per_sec = (bytes_processed as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed_s;
+    let warn_threshold = if cfg!(debug_assertions) { 1.5 } else { 4.0 };
 
-    let (status, details) = if errors > 0 {
+    let (status, details, why_verdict, suggested_action) = if errors > 0 {
         (
             HealthStatus::Fail,
             format!("Se detectaron {errors} errores de bit en bloque de {size_mb} MB."),
+            format!(
+                "Al releer los patrones 0xAA55 / 0x55AA se encontraron {errors} palabras corruptas (esperado: 0)."
+            ),
+            "Posible módulo de RAM inestable. Revisá XMP/EXPO o corré una verificación extendida de memoria."
+                .to_string(),
         )
-    } else if gb_per_sec < 4.0 {
+    } else if gb_per_sec < warn_threshold {
         (
             HealthStatus::Warn,
             format!("0 errores en {size_mb} MB, pero ancho de banda bajo ({gb_per_sec:.2} GB/s)."),
+            format!(
+                "La integridad dio 0 errores, pero el throughput ({gb_per_sec:.2} GB/s) quedó debajo del umbral ({warn_threshold:.1} GB/s). Suele pasar por presión de RAM/swap alto."
+            ),
+            "Cerrá aplicaciones pesadas en memoria/swap y volvé a ejecutar la prueba (en build release el throughput es mayor)."
+                .to_string(),
         )
     } else {
         (
             HealthStatus::Pass,
             format!("0 errores de bit en {size_mb} MB (patrones alternos verificados)."),
+            format!(
+                "Integridad limpia (0 errores en {} MB procesados) con ancho de banda {gb_per_sec:.2} GB/s (umbral >= {warn_threshold:.1} GB/s).",
+                bytes_processed / (1024 * 1024)
+            ),
+            "Sin acciones necesarias: la memoria pasó las pruebas de integridad y velocidad."
+                .to_string(),
         )
     };
 
@@ -304,6 +352,17 @@ where
         status,
         primary_metric: format!("{gb_per_sec:.1} GB/s"),
         details,
+        what_was_tested: vec![
+            format!("Reserva contigua de {size_mb} MB en RAM."),
+            "Escritura y verificación de lectura con patrón 0xAAAA5555AAAA5555.".into(),
+            "Escritura y verificación de lectura con patrón inverso 0x5555AAAA5555AAAA.".into(),
+            format!(
+                "Medición de ancho de banda total sobre {} MB procesados.",
+                bytes_processed / (1024 * 1024)
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -364,6 +423,12 @@ where
             status: HealthStatus::Fail,
             primary_metric: "Error I/O".into(),
             details: format!("No se pudo escribir archivo de prueba: {err}"),
+            what_was_tested: vec![format!(
+                "Intento de escritura secuencial de {size_mb} MB en directorio temporal."
+            )],
+            why_verdict: format!("El sistema devolvió error de escritura: {err}"),
+            suggested_action:
+                "Verificá espacio libre en disco, permisos de escritura y estado SMART.".into(),
             duration_ms: start.elapsed().as_millis(),
         };
     }
@@ -403,6 +468,9 @@ where
                 status: HealthStatus::Fail,
                 primary_metric: "Error lectura".into(),
                 details: format!("Fallo leyendo archivo de prueba: {err}"),
+                what_was_tested: vec![format!("Lectura secuencial de {size_mb} MB desde disco.")],
+                why_verdict: format!("Error de lectura en disco: {err}"),
+                suggested_action: "Hacé backup inmediato y revisá salud SMART del volumen.".into(),
                 duration_ms: start.elapsed().as_millis(),
             };
         }
@@ -433,10 +501,24 @@ where
     let iops = samples as f64 / rand_start.elapsed().as_secs_f64().max(0.001);
     on_progress(100, "Finalizado");
 
-    let status = if write_mb_s < 80.0 || read_mb_s < 100.0 {
-        HealthStatus::Warn
+    let (status, why_verdict, suggested_action) = if write_mb_s < 80.0 || read_mb_s < 100.0 {
+        (
+            HealthStatus::Warn,
+            format!(
+                "Velocidad medida W {write_mb_s:.0} MB/s / R {read_mb_s:.0} MB/s por debajo del umbral SSD esperado (>=80 MB/s escritura, >=100 MB/s lectura)."
+            ),
+            "Verificá si el disco está casi lleno (>85%), si es un HDD mecánico o si hay procesos haciendo backup/indexación."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Escritura ({write_mb_s:.0} MB/s), lectura ({read_mb_s:.0} MB/s) y 4K ({iops:.0} IOPS) dentro de rangos óptimos."
+            ),
+            "Sin acciones necesarias: el almacenamiento responde con buena velocidad y sin errores I/O."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -444,6 +526,15 @@ where
         status,
         primary_metric: format!("W {write_mb_s:.0} / R {read_mb_s:.0} MB/s"),
         details: format!("Lectura aleatoria 4K: {iops:.0} IOPS · Archivo temporal limpiado."),
+        what_was_tested: vec![
+            format!("Escritura secuencial de {size_mb} MB (bloques de 1 MB) + sync_all() a disco."),
+            format!("Lectura secuencial completa de {size_mb} MB."),
+            format!(
+                "512 lecturas aleatorias de 4 KB ({iops:.0} IOPS) + borrado automático del archivo temporal."
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -498,6 +589,13 @@ where
             status: HealthStatus::Fail,
             primary_metric: "Sin conexión".into(),
             details: "Ningún probe TCP respondió (verificá tu conexión o firewall).".into(),
+            what_was_tested: vec![
+                "Resolución DNS de cloudflare.com.".into(),
+                "6 conexiones TCP (timeout 1.5s) a 1.1.1.1:443, 8.8.8.8:443 y 9.9.9.9:443.".into(),
+            ],
+            why_verdict: "0 de 6 probes TCP respondieron (100% de pérdida).".into(),
+            suggested_action: "Verificá tu conexión Wi-Fi/Ethernet, VPN o firewall corporativo."
+                .into(),
             duration_ms: start.elapsed().as_millis(),
         };
     }
@@ -506,12 +604,34 @@ where
     let jitter_ms = compute_jitter(&samples_ms);
     let loss_pct = (failed as f64 / total_probes as f64) * 100.0;
 
-    let status = if loss_pct > 20.0 || avg_ms > 150.0 {
-        HealthStatus::Fail
+    let (status, why_verdict, suggested_action) = if loss_pct > 20.0 || avg_ms > 150.0 {
+        (
+            HealthStatus::Fail,
+            format!(
+                "Latencia media {avg_ms:.1} ms o pérdida {loss_pct:.0}% superan los límites críticos (>150 ms o >20% pérdida)."
+            ),
+            "Revisá señal Wi-Fi, cable Ethernet o probá aplicar DNS 1.1.1.1 / 8.8.8.8 desde Perfiles."
+                .to_string(),
+        )
     } else if avg_ms > 65.0 || jitter_ms > 20.0 || !dns_ok {
-        HealthStatus::Warn
+        (
+            HealthStatus::Warn,
+            format!(
+                "Latencia {avg_ms:.1} ms, jitter {jitter_ms:.1} ms o DNS {} muestran variabilidad moderada (umbrales: <=65 ms, jitter <=20 ms).",
+                if dns_ok { format!("{dns_ms:.1} ms") } else { "fallido".into() }
+            ),
+            "Si jugás o trabajás con SSH/videollamadas, aplicá las optimizaciones de Red del perfil Desarrollador o Gamer."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Latencia media {avg_ms:.1} ms (<=65 ms), jitter {jitter_ms:.1} ms (<=20 ms), DNS {dns_ms:.1} ms y {loss_pct:.0}% pérdida."
+            ),
+            "Sin acciones necesarias: tu conexión responde con baja latencia y estabilidad."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -519,6 +639,18 @@ where
         status,
         primary_metric: format!("{avg_ms:.1} ms"),
         details: format!("Jitter {jitter_ms:.1} ms · DNS {dns_ms:.1} ms · Pérdida {loss_pct:.0}%."),
+        what_was_tested: vec![
+            format!("Resolución DNS de cloudflare.com ({dns_ms:.1} ms)."),
+            format!(
+                "{} de {total_probes} probes TCP exitosos contra 1.1.1.1, 8.8.8.8 y 9.9.9.9 (:443).",
+                samples_ms.len()
+            ),
+            format!(
+                "Cálculo de jitter consecutivo ({jitter_ms:.1} ms) y pérdida ({loss_pct:.0}%)."
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -562,10 +694,24 @@ where
     let avg = deltas_ms.iter().sum::<f64>() / deltas_ms.len().max(1) as f64;
     let fps = 1000.0 / avg.max(0.1);
 
-    let status = if p99 > 24.0 {
-        HealthStatus::Warn
+    let (status, why_verdict, suggested_action) = if p99 > 24.0 {
+        (
+            HealthStatus::Warn,
+            format!(
+                "El percentil p99 de cuadro fue {p99:.1} ms (umbral <=24.0 ms para fluidez estable a 60 Hz)."
+            ),
+            "Cerrá tareas pesadas en segundo plano o activá el plan Alto Rendimiento en Perfiles."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Promedio {avg:.2} ms ({fps:.1} FPS) con p99 en {p99:.1} ms (umbral <=24.0 ms)."
+            ),
+            "Sin acciones necesarias: el temporizador y el scheduling responden sin micro-cortes."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -573,6 +719,12 @@ where
         status,
         primary_metric: format!("{fps:.1} FPS (p99 {p99:.1} ms)"),
         details: "Estabilidad del temporizador y presupuesto de cuadro de 16.67 ms.".into(),
+        what_was_tested: vec![
+            format!("{total_frames} intervalos consecutivos con presupuesto de 16.67 ms (60 Hz)."),
+            format!("Medición de latencia promedio ({avg:.2} ms) y pico p99 ({p99:.1} ms)."),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -656,6 +808,12 @@ fn cancelled_result(kind: TestKind, start: Instant) -> TestResult {
         status: HealthStatus::Warn,
         primary_metric: "Cancelado".into(),
         details: "Prueba cancelada por el usuario.".into(),
+        what_was_tested: vec![
+            "Ejecución interrumpida manualmente antes de completar todas las fases.".into(),
+        ],
+        why_verdict: "Se detuvo a pedido del usuario; el resultado es parcial.".into(),
+        suggested_action:
+            "Ejecutá la prueba nuevamente cuando quieras obtener un veredicto completo.".into(),
         duration_ms: start.elapsed().as_millis(),
     }
 }

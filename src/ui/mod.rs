@@ -91,6 +91,7 @@ pub struct HardwareForgeApp {
     config: AppConfig,
     logo_image: Arc<Image>,
     selected_keys: HashSet<SettingKey>,
+    expanded_tests: HashSet<TestKind>,
     selection_initialized: bool,
     bridge: Arc<Mutex<AsyncBridge>>,
     cancel_flag: Arc<AtomicBool>,
@@ -184,6 +185,7 @@ impl HardwareForgeApp {
             config,
             logo_image,
             selected_keys: HashSet::new(),
+            expanded_tests: HashSet::new(),
             selection_initialized: false,
             bridge,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -478,6 +480,77 @@ impl HardwareForgeApp {
             prog.stage = "Cancelando...".into();
         }
         cx.notify();
+    }
+
+    fn toggle_test_detail(&mut self, kind: TestKind, cx: &mut Context<Self>) {
+        if !self.expanded_tests.remove(&kind) {
+            self.expanded_tests.insert(kind);
+        }
+        cx.notify();
+    }
+
+    fn create_manual_snapshot(&mut self, cx: &mut Context<Self>) {
+        let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
+        let Some(state) = state else {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.banner_message = Some((
+                    "Esperá un segundo a que termine de leer el estado del sistema.".into(),
+                    true,
+                ));
+            }
+            cx.notify();
+            return;
+        };
+
+        let label = format!("Manual ({})", self.config.active_profile.title());
+        match self.optimizer.create_manual_snapshot(&label, &state) {
+            Ok(snap) => {
+                let snaps = self.optimizer.list_snapshots().unwrap_or_default();
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.snapshots = snaps;
+                    guard.banner_message =
+                        Some((format!("Snapshot manual guardado: {}", snap.id), false));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((format!("Error creando snapshot: {err}"), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_snapshot(&mut self, id: String, cx: &mut Context<Self>) {
+        match self.optimizer.delete_snapshot(&id) {
+            Ok(()) => {
+                let snaps = self.optimizer.list_snapshots().unwrap_or_default();
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.snapshots = snaps;
+                    guard.banner_message = Some((format!("Snapshot {id} eliminado."), false));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message =
+                        Some((format!("Error eliminando snapshot: {err}"), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_snapshots_folder(&mut self) {
+        let dir = self.optimizer.snapshots_dir().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&dir).spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        }
     }
 
     fn export_report(&mut self, cx: &mut Context<Self>) {
@@ -802,12 +875,15 @@ impl HardwareForgeApp {
                     .border_color(rgb(theme::BORDER_HAIRLINE))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .justify_between()
-                            .gap(px(8.))
+                            .gap(px(12.))
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
@@ -1103,9 +1179,89 @@ impl HardwareForgeApp {
             let active_prog = progress.as_ref().filter(|p| p.kind == kind);
             let is_running = active_prog.is_some();
             let res = results.get(&kind);
+            let is_expanded = self.expanded_tests.contains(&kind);
+
+            let detail_panel = res.filter(|_| is_expanded).map(|r| {
+                let mut steps_col = div().flex().flex_col().gap(px(3.));
+                for step in &r.what_was_tested {
+                    steps_col = steps_col.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("• {step}")),
+                    );
+                }
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .mt(px(4.))
+                    .p(px(12.))
+                    .rounded(px(6.))
+                    .bg(rgb(0x0E1117))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!("QUÉ SE PROBÓ ({} ms)", r.duration_ms)),
+                            )
+                            .child(steps_col),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::status_color(r.status))
+                                    .child(format!("POR QUÉ DIO {}", r.status.label())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(r.why_verdict.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .child("ACCIÓN RECOMENDADA"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(r.suggested_action.clone()),
+                            ),
+                    )
+            });
 
             rows = rows.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -1120,6 +1276,8 @@ impl HardwareForgeApp {
                     })
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1164,7 +1322,7 @@ impl HardwareForgeApp {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(12.))
+                                    .gap(px(10.))
                                     .when_some(res, |el, r| {
                                         el.child(
                                             div()
@@ -1174,6 +1332,38 @@ impl HardwareForgeApp {
                                                 .child(r.primary_metric.clone()),
                                         )
                                         .child(components::status_pill(r.status))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "detail-test-{kind:?}"
+                                                )))
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .rounded(px(5.))
+                                                .cursor_pointer()
+                                                .bg(rgb(theme::BG_CONTROL))
+                                                .border_1()
+                                                .border_color(if is_expanded {
+                                                    rgb(theme::ACCENT_CYAN)
+                                                } else {
+                                                    rgb(theme::BORDER_HAIRLINE)
+                                                })
+                                                .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_test_detail(kind, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(theme::ACCENT_CYAN))
+                                                        .child(if is_expanded {
+                                                            "Ocultar"
+                                                        } else {
+                                                            "Ver detalle"
+                                                        }),
+                                                ),
+                                        )
                                     })
                                     .child(
                                         div()
@@ -1208,7 +1398,8 @@ impl HardwareForgeApp {
                             p.percent as f32,
                             rgb(theme::ACCENT_CYAN),
                         ))
-                    }),
+                    })
+                    .when_some(detail_panel, |el, panel| el.child(panel)),
             );
         }
 
@@ -1743,28 +1934,84 @@ impl HardwareForgeApp {
 
     fn render_snapshots(
         &self,
+        system_state: &Option<SystemSettingsState>,
         snapshots: &[ConfigSnapshot],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap(px(10.));
+        let current_preview = match system_state {
+            Some(s) => div()
+                .w_full()
+                .min_w_0()
+                .p(px(16.))
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_PANEL))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("Estado actual del sistema (lo que respalda cada snapshot)"),
+                )
+                .child(components::ledger_row(
+                    "Plan de energía",
+                    s.power_mode.clone(),
+                ))
+                .child(components::ledger_row(
+                    "Suspensión en corriente (AC)",
+                    format!("{} min", s.ac_sleep_minutes),
+                ))
+                .child(components::ledger_row(
+                    "Interfaz de red / DNS",
+                    format!("{} · {}", s.primary_network_service, s.dns_servers),
+                ))
+                .child(components::ledger_row(
+                    "Red (ahorro / baja latencia)",
+                    format!("{} / {}", s.network_power_saving, s.network_low_latency),
+                ))
+                .child(components::ledger_row(
+                    "Game Mode / Prioridad",
+                    format!("{} / {}", s.game_mode, s.foreground_priority),
+                )),
+            None => div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_PANEL))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("Leyendo estado actual del sistema..."),
+        };
+
+        let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(10.));
 
         if snapshots.is_empty() {
             list = list.child(
                 div()
-                    .p(px(20.))
+                    .w_full()
+                    .p(px(18.))
                     .rounded(px(8.))
                     .bg(rgb(theme::BG_PANEL))
                     .border_1()
                     .border_color(rgb(theme::BORDER_HAIRLINE))
-                    .text_size(px(13.))
+                    .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Todavía no hay snapshots guardados. Cada vez que apliques un perfil, HardwareForge guardará automáticamente el estado previo acá para revertir con 1 clic."),
+                    .child("Todavía no hay puntos de restauración guardados. Podés crear uno manual ahora con \"Crear snapshot ahora\" o se guardará uno automáticamente cada vez que apliques un perfil."),
             );
         } else {
             for snap in snapshots {
                 let snap_clone = snap.clone();
+                let snap_id_del = snap.id.clone();
                 list = list.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .justify_between()
@@ -1787,44 +2034,69 @@ impl HardwareForgeApp {
                                         .text_size(px(14.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::TEXT_PRIMARY))
-                                        .child(format!(
-                                            "{} · Perfil {}",
-                                            snap.id, snap.profile_label
-                                        )),
+                                        .child(format!("{} · {}", snap.id, snap.profile_label)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::TEXT_SECONDARY))
                                         .child(format!(
-                                            "{} ajustes respaldados · Red: {} · Energía previa: {}",
+                                            "{} ajustes · Energía: {} · DNS: {} ({})",
                                             snap.applied_keys.len(),
-                                            snap.previous_state.primary_network_service,
-                                            snap.previous_state.power_mode
+                                            snap.previous_state.power_mode,
+                                            snap.previous_state.dns_servers,
+                                            snap.previous_state.primary_network_service
                                         )),
                                 ),
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("rb-{}", snap.id)))
                                 .flex_shrink_0()
-                                .px(px(14.))
-                                .py(px(8.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .bg(rgb(theme::BG_CONTROL))
-                                .border_1()
-                                .border_color(rgb(theme::STATUS_WARN))
-                                .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.rollback_snapshot(snap_clone.clone(), cx);
-                                }))
+                                .flex()
+                                .flex_row()
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::STATUS_WARN))
-                                        .child("Revertir snapshot"),
+                                        .id(SharedString::from(format!("rb-{}", snap.id)))
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(rgb(theme::BG_CONTROL))
+                                        .border_1()
+                                        .border_color(rgb(theme::STATUS_WARN))
+                                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rollback_snapshot(snap_clone.clone(), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::STATUS_WARN))
+                                                .child("Revertir"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("del-{}", snap.id)))
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(rgb(theme::BG_CONTROL))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .hover(|s| s.bg(rgb(0x2F1215)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_snapshot(snap_id_del.clone(), cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                                .child("Eliminar"),
+                                        ),
                                 ),
                         ),
                 );
@@ -1839,26 +2111,87 @@ impl HardwareForgeApp {
             .gap(px(16.))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(3.))
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Snapshots y Rollback"),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Snapshots y Rollback"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Guardá puntos de restauración antes de optimizar para volver exactamente al estado anterior con 1 clic."),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!(
-                                "Carpeta local de backups: {}",
-                                self.optimizer.snapshots_dir().display()
-                            )),
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("open-snapshots-dir-btn")
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, _cx| {
+                                        this.open_snapshots_folder();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("Abrir carpeta"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("create-manual-snapshot-btn")
+                                    .px(px(14.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::ACCENT_CYAN_BG))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT_CYAN))
+                                    .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.create_manual_snapshot(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("Crear snapshot ahora"),
+                                    ),
+                            ),
                     ),
             )
+            .child(current_preview)
             .child(list)
     }
 
@@ -2063,7 +2396,9 @@ impl Render for HardwareForgeApp {
             ActiveTab::Profiles => self
                 .render_profiles(&system_state, system_loading, applying, cx)
                 .into_any_element(),
-            ActiveTab::Snapshots => self.render_snapshots(&snapshots, cx).into_any_element(),
+            ActiveTab::Snapshots => self
+                .render_snapshots(&system_state, &snapshots, cx)
+                .into_any_element(),
             ActiveTab::Settings => self
                 .render_settings(&update_status, &available, busy, cx)
                 .into_any_element(),
