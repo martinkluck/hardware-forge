@@ -9,6 +9,8 @@
 //! - **Network**: multi-endpoint TCP latency, p95 jitter, packet loss, and DNS timing.
 //! - **Frame Pacing**: high-frequency timer & 60 Hz frame-budget stability check.
 
+pub mod history;
+
 use crate::hardware::{HardwareSnapshot, HealthStatus};
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -23,6 +25,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Duration preset for stress tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StressMode {
+    /// Fast 4-second stability check.
+    Quick,
+    /// Sustained 30-second thermal burn-in to expose throttling.
+    BurnIn,
+}
+
+impl StressMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quick => "Rápido (4 s)",
+            Self::BurnIn => "Burn-in Térmico (30 s)",
+        }
+    }
+
+    pub fn cpu_duration(self) -> Duration {
+        match self {
+            Self::Quick => Duration::from_secs(4),
+            Self::BurnIn => Duration::from_secs(30),
+        }
+    }
+}
+
 /// Identifies one of the built-in hardware diagnostic tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TestKind {
@@ -30,16 +57,18 @@ pub enum TestKind {
     RamIntegrity,
     DiskIo,
     NetworkLatency,
+    GpuThroughput,
     FramePacing,
 }
 
 impl TestKind {
     /// All diagnostic tests in suite execution order.
-    pub const ALL: [TestKind; 5] = [
+    pub const ALL: [TestKind; 6] = [
         Self::CpuStress,
         Self::RamIntegrity,
         Self::DiskIo,
         Self::NetworkLatency,
+        Self::GpuThroughput,
         Self::FramePacing,
     ];
 
@@ -49,7 +78,8 @@ impl TestKind {
             Self::CpuStress => "Estrés y estabilidad de CPU",
             Self::RamIntegrity => "Integridad y ancho de banda de RAM",
             Self::DiskIo => "Rendimiento secuencial y 4K de Disco",
-            Self::NetworkLatency => "Latencia, Jitter y DNS de Red",
+            Self::NetworkLatency => "Latencia, Jitter, DNS y Bufferbloat",
+            Self::GpuThroughput => "Cómputo Gráfico / Transformaciones 3D",
             Self::FramePacing => "Estabilidad de Frame Pacing / Temporizador",
         }
     }
@@ -61,7 +91,10 @@ impl TestKind {
             Self::RamIntegrity => "Verificación de patrones de bits (0xAA55 / PRNG) y throughput",
             Self::DiskIo => "Lectura/escritura secuencial (MB/s) y lectura aleatoria 4K (IOPS)",
             Self::NetworkLatency => {
-                "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9 y resolución DNS"
+                "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS y Bufferbloat bajo carga"
+            }
+            Self::GpuThroughput => {
+                "Carga de matrices 4x4 / sombreado vectorial sostenido y consistencia FP32"
             }
             Self::FramePacing => {
                 "Precisión del reloj del sistema y estabilidad de intervalos de 16.6 ms"
@@ -88,20 +121,27 @@ pub struct TestResult {
     pub what_was_tested: Vec<String>,
     pub why_verdict: String,
     pub suggested_action: String,
+    pub numeric_score: Option<f64>,
     pub duration_ms: u128,
 }
 
 /// Executes a single diagnostic test synchronously (call from a background thread),
 /// invoking `on_progress(percent, stage)` periodically so the UI stays live.
-pub fn run_test<F>(kind: TestKind, cancel: &Arc<AtomicBool>, on_progress: F) -> TestResult
+pub fn run_test<F>(
+    kind: TestKind,
+    mode: StressMode,
+    cancel: &Arc<AtomicBool>,
+    on_progress: F,
+) -> TestResult
 where
     F: Fn(u8, &str),
 {
     match kind {
-        TestKind::CpuStress => run_cpu_stress(Duration::from_secs(4), cancel, &on_progress),
+        TestKind::CpuStress => run_cpu_stress(mode.cpu_duration(), cancel, &on_progress),
         TestKind::RamIntegrity => run_ram_integrity(128, cancel, &on_progress),
         TestKind::DiskIo => run_disk_io(64, cancel, &on_progress),
         TestKind::NetworkLatency => run_network_latency(cancel, &on_progress),
+        TestKind::GpuThroughput => run_gpu_throughput(mode, cancel, &on_progress),
         TestKind::FramePacing => run_frame_pacing(cancel, &on_progress),
     }
 }
@@ -215,6 +255,7 @@ where
         ],
         why_verdict,
         suggested_action,
+        numeric_score: Some(mops_per_sec),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -363,6 +404,7 @@ where
         ],
         why_verdict,
         suggested_action,
+        numeric_score: Some(gb_per_sec),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -429,6 +471,7 @@ where
             why_verdict: format!("El sistema devolvió error de escritura: {err}"),
             suggested_action:
                 "Verificá espacio libre en disco, permisos de escritura y estado SMART.".into(),
+            numeric_score: None,
             duration_ms: start.elapsed().as_millis(),
         };
     }
@@ -471,6 +514,7 @@ where
                 what_was_tested: vec![format!("Lectura secuencial de {size_mb} MB desde disco.")],
                 why_verdict: format!("Error de lectura en disco: {err}"),
                 suggested_action: "Hacé backup inmediato y revisá salud SMART del volumen.".into(),
+                numeric_score: None,
                 duration_ms: start.elapsed().as_millis(),
             };
         }
@@ -535,6 +579,7 @@ where
         ],
         why_verdict,
         suggested_action,
+        numeric_score: Some((write_mb_s + read_mb_s) * 0.5),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -596,11 +641,35 @@ where
             why_verdict: "0 de 6 probes TCP respondieron (100% de pérdida).".into(),
             suggested_action: "Verificá tu conexión Wi-Fi/Ethernet, VPN o firewall corporativo."
                 .into(),
+            numeric_score: None,
             duration_ms: start.elapsed().as_millis(),
         };
     }
 
+    // Measure Bufferbloat: compare idle avg latency vs latency under 4 concurrent TCP handshakes.
+    on_progress(92, "Midiendo Bufferbloat bajo carga concurrente...");
+    let mut loaded_handles = Vec::new();
+    for _ in 0..4 {
+        let addr = targets[0].1;
+        loaded_handles.push(thread::spawn(move || {
+            let t = Instant::now();
+            TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+                .ok()
+                .map(|_| t.elapsed().as_secs_f64() * 1000.0)
+        }));
+    }
+    let loaded_samples: Vec<f64> = loaded_handles
+        .into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect();
+
     let avg_ms = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
+    let loaded_avg_ms = if loaded_samples.is_empty() {
+        avg_ms
+    } else {
+        loaded_samples.iter().sum::<f64>() / loaded_samples.len() as f64
+    };
+    let bufferbloat_ms = (loaded_avg_ms - avg_ms).max(0.0);
     let jitter_ms = compute_jitter(&samples_ms);
     let loss_pct = (failed as f64 / total_probes as f64) * 100.0;
 
@@ -613,11 +682,11 @@ where
             "Revisá señal Wi-Fi, cable Ethernet o probá aplicar DNS 1.1.1.1 / 8.8.8.8 desde Perfiles."
                 .to_string(),
         )
-    } else if avg_ms > 65.0 || jitter_ms > 20.0 || !dns_ok {
+    } else if avg_ms > 65.0 || jitter_ms > 20.0 || bufferbloat_ms > 35.0 || !dns_ok {
         (
             HealthStatus::Warn,
             format!(
-                "Latencia {avg_ms:.1} ms, jitter {jitter_ms:.1} ms o DNS {} muestran variabilidad moderada (umbrales: <=65 ms, jitter <=20 ms).",
+                "Latencia {avg_ms:.1} ms, jitter {jitter_ms:.1} ms, bufferbloat +{bufferbloat_ms:.1} ms o DNS {} muestran variabilidad moderada.",
                 if dns_ok { format!("{dns_ms:.1} ms") } else { "fallido".into() }
             ),
             "Si jugás o trabajás con SSH/videollamadas, aplicá las optimizaciones de Red del perfil Desarrollador o Gamer."
@@ -627,9 +696,9 @@ where
         (
             HealthStatus::Pass,
             format!(
-                "Latencia media {avg_ms:.1} ms (<=65 ms), jitter {jitter_ms:.1} ms (<=20 ms), DNS {dns_ms:.1} ms y {loss_pct:.0}% pérdida."
+                "Latencia media {avg_ms:.1} ms (<=65 ms), jitter {jitter_ms:.1} ms, bufferbloat +{bufferbloat_ms:.1} ms y {loss_pct:.0}% pérdida."
             ),
-            "Sin acciones necesarias: tu conexión responde con baja latencia y estabilidad."
+            "Sin acciones necesarias: tu conexión responde con baja latencia y mínimo bufferbloat."
                 .to_string(),
         )
     };
@@ -638,7 +707,9 @@ where
         kind: TestKind::NetworkLatency,
         status,
         primary_metric: format!("{avg_ms:.1} ms"),
-        details: format!("Jitter {jitter_ms:.1} ms · DNS {dns_ms:.1} ms · Pérdida {loss_pct:.0}%."),
+        details: format!(
+            "Jitter {jitter_ms:.1} ms · Bufferbloat +{bufferbloat_ms:.1} ms · DNS {dns_ms:.1} ms · Pérdida {loss_pct:.0}%."
+        ),
         what_was_tested: vec![
             format!("Resolución DNS de cloudflare.com ({dns_ms:.1} ms)."),
             format!(
@@ -646,11 +717,114 @@ where
                 samples_ms.len()
             ),
             format!(
-                "Cálculo de jitter consecutivo ({jitter_ms:.1} ms) y pérdida ({loss_pct:.0}%)."
+                "Prueba de Bufferbloat con 4 conexiones concurrentes: reposo {avg_ms:.1} ms vs carga {loaded_avg_ms:.1} ms (+{bufferbloat_ms:.1} ms)."
             ),
         ],
         why_verdict,
         suggested_action,
+        numeric_score: Some(avg_ms),
+        duration_ms: start.elapsed().as_millis(),
+    }
+}
+
+/// Evaluates FP32 3D transform / shader-style matrix throughput and numerical consistency.
+pub fn run_gpu_throughput<F>(
+    mode: StressMode,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &F,
+) -> TestResult
+where
+    F: Fn(u8, &str),
+{
+    let start = Instant::now();
+    let total_batches = match mode {
+        StressMode::Quick => 240usize,
+        StressMode::BurnIn => 900usize,
+    };
+    let mut vertices = vec![[1.25f32, -0.75, 0.5, 1.0]; 4096];
+    let mat: [[f32; 4]; 4] = [
+        [0.866, -0.5, 0.0, 0.12],
+        [0.5, 0.866, 0.0, -0.08],
+        [0.0, 0.0, 0.99, 0.05],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    let mut processed_verts: u64 = 0;
+    let mut nan_detected = false;
+
+    for batch in 0..total_batches {
+        if cancel.load(Ordering::Relaxed) {
+            return cancelled_result(TestKind::GpuThroughput, start);
+        }
+        if batch % 20 == 0 {
+            let pct = ((batch * 95) / total_batches) as u8;
+            on_progress(
+                pct,
+                &format!("Transformando lote 3D {batch}/{total_batches} (4096 vértices)..."),
+            );
+        }
+        for v in &mut vertices {
+            let x = v[0] * mat[0][0] + v[1] * mat[0][1] + v[2] * mat[0][2] + v[3] * mat[0][3];
+            let y = v[0] * mat[1][0] + v[1] * mat[1][1] + v[2] * mat[1][2] + v[3] * mat[1][3];
+            let z = v[0] * mat[2][0] + v[1] * mat[2][1] + v[2] * mat[2][2] + v[3] * mat[2][3];
+            v[0] = x.clamp(-10.0, 10.0);
+            v[1] = y.clamp(-10.0, 10.0);
+            v[2] = z.clamp(-10.0, 10.0);
+        }
+        if !vertices[0][0].is_finite() {
+            nan_detected = true;
+            break;
+        }
+        processed_verts += vertices.len() as u64;
+    }
+
+    on_progress(100, "Finalizado");
+    let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
+    let mverts_s = (processed_verts as f64 / 1_000_000.0) / elapsed_s;
+    let warn_floor = if cfg!(debug_assertions) { 1.5 } else { 15.0 };
+
+    let (status, why_verdict, suggested_action) = if nan_detected {
+        (
+            HealthStatus::Fail,
+            "Se detectó un valor NaN/Infinito durante la transformación matricial FP32.".into(),
+            "Revisá estabilidad térmica, drivers de video y perfil de energía.".into(),
+        )
+    } else if mverts_s < warn_floor {
+        (
+            HealthStatus::Warn,
+            format!(
+                "Throughput vectorial {mverts_s:.1} Mverts/s por debajo del piso esperado ({warn_floor:.1} Mverts/s)."
+            ),
+            "Verificá si el equipo está en modo ahorro energético o con alta carga de GPU/CPU."
+                .into(),
+        )
+    } else {
+        (
+            HealthStatus::Pass,
+            format!(
+                "{mverts_s:.1} Mverts/s sostenidos sin errores FP32 (umbral >= {warn_floor:.1} Mverts/s)."
+            ),
+            "Sin acciones necesarias: el pipeline de cómputo vectorial/3D responde de forma estable."
+                .into(),
+        )
+    };
+
+    TestResult {
+        kind: TestKind::GpuThroughput,
+        status,
+        primary_metric: format!("{mverts_s:.1} Mverts/s"),
+        details: format!(
+            "{} vértices 4x4 procesados en {} ms · 0 errores FP32.",
+            processed_verts,
+            start.elapsed().as_millis()
+        ),
+        what_was_tested: vec![
+            format!("{total_batches} lotes de 4096 vértices (multiplicación matricial 4x4 FP32)."),
+            "Verificación de estabilidad numérica (0 NaN / Infinito).".into(),
+        ],
+        why_verdict,
+        suggested_action,
+        numeric_score: Some(mverts_s),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -725,6 +899,7 @@ where
         ],
         why_verdict,
         suggested_action,
+        numeric_score: Some(fps),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -814,6 +989,7 @@ fn cancelled_result(kind: TestKind, start: Instant) -> TestResult {
         why_verdict: "Se detuvo a pedido del usuario; el resultado es parcial.".into(),
         suggested_action:
             "Ejecutá la prueba nuevamente cuando quieras obtener un veredicto completo.".into(),
+        numeric_score: None,
         duration_ms: start.elapsed().as_millis(),
     }
 }

@@ -181,6 +181,7 @@ pub struct HardwareExtras {
     pub battery_summary: String,
     pub disk_health_summary: String,
     pub ram_details: String,
+    pub link_speed_summary: String,
 }
 
 /// Narrow, deep interface encapsulating all OS-specific inspection and mutation.
@@ -279,9 +280,10 @@ pub mod fake {
         fn read_hardware_extras(&self) -> HardwareExtras {
             HardwareExtras {
                 gpu_summary: "Apple M3 Pro (Simulated)".into(),
-                battery_summary: "Normal · 96% · 42 ciclos".into(),
+                battery_summary: "Normal · 96% salud · 42 ciclos".into(),
                 disk_health_summary: "SMART Verificado".into(),
                 ram_details: "LPDDR5 Unified".into(),
+                link_speed_summary: "en0 · 1000 Mbps".into(),
             }
         }
 

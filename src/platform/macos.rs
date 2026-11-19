@@ -78,12 +78,15 @@ impl SystemAdapter for MacOsAdapter {
         let disk_health_summary =
             read_macos_smart().unwrap_or_else(|| "Verificación SMART no disponible".into());
         let ram_details = read_macos_ram_type().unwrap_or_else(|| "Memoria del sistema".into());
+        let link_speed_summary =
+            read_macos_link_speed().unwrap_or_else(|| "Interfaz activa estándar".into());
 
         HardwareExtras {
             gpu_summary,
             battery_summary,
             disk_health_summary,
             ram_details,
+            link_speed_summary,
         }
     }
 
@@ -370,11 +373,79 @@ fn read_macos_gpu() -> Option<String> {
 
 fn read_macos_battery() -> Option<String> {
     let batt = run_stdout("pmset", &["-g", "batt"])?;
-    let summary_line = batt.lines().nth(1)?.trim();
-    if let Some(after_tab) = summary_line.split('\t').nth(1) {
-        return Some(after_tab.trim().to_string());
+    let charge = batt
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split('\t').nth(1))
+        .map(|s| s.split(';').take(2).collect::<Vec<_>>().join(" · "))
+        .unwrap_or_default();
+
+    // Enrich with real cycle count and design vs max capacity health from AppleSmartBattery.
+    let ioreg = run_stdout("ioreg", &["-rn", "AppleSmartBattery"]).unwrap_or_default();
+    let cycles = parse_ioreg_u64(&ioreg, "CycleCount");
+    let max_cap = parse_ioreg_u64(&ioreg, "AppleRawMaxCapacity")
+        .or_else(|| parse_ioreg_u64(&ioreg, "MaxCapacity"));
+    let design_cap = parse_ioreg_u64(&ioreg, "DesignCapacity");
+
+    let health = match (max_cap, design_cap) {
+        (Some(max), Some(design)) if design > 0 => {
+            let pct = ((max as f64 / design as f64) * 100.0).min(100.0);
+            Some(format!("Salud {pct:.0}%"))
+        }
+        _ => None,
+    };
+
+    let mut parts = Vec::new();
+    if !charge.trim().is_empty() {
+        parts.push(charge.trim().to_string());
     }
-    Some(summary_line.to_string())
+    if let Some(h) = health {
+        parts.push(h);
+    }
+    if let Some(c) = cycles {
+        parts.push(format!("{c} ciclos"));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn parse_ioreg_u64(raw: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\" = ");
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix(&needle)
+            && let Ok(val) = rest.trim().parse::<u64>()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn read_macos_link_speed() -> Option<String> {
+    let out = run_stdout("ifconfig", &["en0"])?;
+    let mut media = None;
+    let mut active = false;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("status: active") {
+            active = true;
+        }
+        if let Some(m) = trimmed.strip_prefix("media:") {
+            media = Some(m.trim().to_string());
+        }
+    }
+    let service = detect_primary_network_service().unwrap_or_else(|| "en0".into());
+    if active {
+        if let Some(m) = media {
+            return Some(format!("{service} · {m}"));
+        }
+        return Some(format!("{service} · Activa"));
+    }
+    Some(format!("{service} · Conectada"))
 }
 
 fn read_macos_smart() -> Option<String> {

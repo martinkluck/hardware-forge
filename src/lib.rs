@@ -16,6 +16,7 @@
 pub mod benchmarks;
 pub mod config;
 pub mod hardware;
+pub mod maintenance;
 pub mod optimizer;
 pub mod platform;
 pub mod profiles;

@@ -16,9 +16,11 @@
 pub mod components;
 pub mod theme;
 
-use crate::benchmarks::{self, TestKind, TestProgress, TestResult};
+use crate::benchmarks::history::{BenchmarkHistory, HistoryEntry};
+use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
 use crate::hardware::{HardwareSnapshot, HealthStatus, TelemetryCollector};
+use crate::maintenance::{self, StartupItem, TempCacheTarget};
 use crate::optimizer::{ConfigSnapshot, Optimizer};
 use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSettingsState};
 use crate::profiles::{self, ProfileKind, Recommendation};
@@ -42,15 +44,17 @@ pub enum ActiveTab {
     Dashboard,
     Tests,
     Profiles,
+    Maintenance,
     Snapshots,
     Settings,
 }
 
 impl ActiveTab {
-    const ALL: [ActiveTab; 5] = [
+    const ALL: [ActiveTab; 6] = [
         Self::Dashboard,
         Self::Tests,
         Self::Profiles,
+        Self::Maintenance,
         Self::Snapshots,
         Self::Settings,
     ];
@@ -60,10 +64,18 @@ impl ActiveTab {
             Self::Dashboard => "Telemetría",
             Self::Tests => "Tests de Hardware",
             Self::Profiles => "Perfiles y Optimización",
+            Self::Maintenance => "Mantenimiento",
             Self::Snapshots => "Snapshots y Rollback",
             Self::Settings => "Actualizaciones",
         }
     }
+}
+
+/// Sort criterion for the Top Processes bottleneck panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessSort {
+    Ram,
+    Cpu,
 }
 
 /// Shared state bridged between background worker threads and the GPUI main view.
@@ -75,8 +87,12 @@ struct AsyncBridge {
     applying_changes: bool,
     snapshots: Vec<ConfigSnapshot>,
     test_results: HashMap<TestKind, TestResult>,
+    previous_scores: HashMap<TestKind, HistoryEntry>,
     active_progress: Option<TestProgress>,
     suite_running: bool,
+    startup_items: Vec<StartupItem>,
+    temp_caches: Vec<TempCacheTarget>,
+    maintenance_loading: bool,
     update_status: Option<String>,
     available_update: Option<UpdateInfo>,
     updater_busy: bool,
@@ -86,6 +102,8 @@ struct AsyncBridge {
 /// Root GPUI view entity for HardwareForge.
 pub struct HardwareForgeApp {
     active_tab: ActiveTab,
+    process_sort: ProcessSort,
+    stress_mode: StressMode,
     adapter: Arc<dyn SystemAdapter>,
     optimizer: Arc<Optimizer>,
     config: AppConfig,
@@ -107,9 +125,11 @@ impl HardwareForgeApp {
         let logo_image = Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG_BYTES.to_vec()));
 
         let initial_snapshots = optimizer.list_snapshots().unwrap_or_default();
+        let initial_history = BenchmarkHistory::load();
         let bridge = Arc::new(Mutex::new(AsyncBridge {
             system_loading: true,
             snapshots: initial_snapshots,
+            previous_scores: initial_history.latest_by_kind(),
             ..Default::default()
         }));
 
@@ -180,6 +200,8 @@ impl HardwareForgeApp {
 
         Self {
             active_tab: ActiveTab::Dashboard,
+            process_sort: ProcessSort::Ram,
+            stress_mode: StressMode::Quick,
             adapter,
             optimizer,
             config,
@@ -398,6 +420,7 @@ impl HardwareForgeApp {
     fn start_single_test(&mut self, kind: TestKind, cx: &mut Context<Self>) {
         let bridge = Arc::clone(&self.bridge);
         let cancel = Arc::clone(&self.cancel_flag);
+        let mode = self.stress_mode;
         cancel.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = bridge.lock() {
             if guard.active_progress.is_some() {
@@ -411,7 +434,7 @@ impl HardwareForgeApp {
         }
         thread::spawn(move || {
             let prog_bridge = Arc::clone(&bridge);
-            let result = benchmarks::run_test(kind, &cancel, move |pct, stage| {
+            let result = benchmarks::run_test(kind, mode, &cancel, move |pct, stage| {
                 if let Ok(mut guard) = prog_bridge.lock() {
                     guard.active_progress = Some(TestProgress {
                         kind,
@@ -420,6 +443,7 @@ impl HardwareForgeApp {
                     });
                 }
             });
+            persist_benchmark_result(&result);
             if let Ok(mut guard) = bridge.lock() {
                 guard.test_results.insert(kind, result);
                 guard.active_progress = None;
@@ -431,6 +455,7 @@ impl HardwareForgeApp {
     fn start_full_suite(&mut self, cx: &mut Context<Self>) {
         let bridge = Arc::clone(&self.bridge);
         let cancel = Arc::clone(&self.cancel_flag);
+        let mode = self.stress_mode;
         cancel.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = bridge.lock() {
             if guard.active_progress.is_some() || guard.suite_running {
@@ -451,7 +476,7 @@ impl HardwareForgeApp {
                     });
                 }
                 let prog_bridge = Arc::clone(&bridge);
-                let result = benchmarks::run_test(kind, &cancel, move |pct, stage| {
+                let result = benchmarks::run_test(kind, mode, &cancel, move |pct, stage| {
                     if let Ok(mut guard) = prog_bridge.lock() {
                         guard.active_progress = Some(TestProgress {
                             kind,
@@ -460,6 +485,7 @@ impl HardwareForgeApp {
                         });
                     }
                 });
+                persist_benchmark_result(&result);
                 if let Ok(mut guard) = bridge.lock() {
                     guard.test_results.insert(kind, result);
                 }
@@ -467,6 +493,87 @@ impl HardwareForgeApp {
             if let Ok(mut guard) = bridge.lock() {
                 guard.active_progress = None;
                 guard.suite_running = false;
+            }
+        });
+        cx.notify();
+    }
+
+    fn refresh_maintenance(&mut self, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.maintenance_loading {
+                return;
+            }
+            guard.maintenance_loading = true;
+        }
+        thread::spawn(move || {
+            let items = maintenance::list_startup_items();
+            let caches = maintenance::scan_temp_caches();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.startup_items = items;
+                guard.temp_caches = caches;
+                guard.maintenance_loading = false;
+            }
+        });
+        cx.notify();
+    }
+
+    fn toggle_startup_item(&mut self, id: String, enable: bool, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        thread::spawn(move || {
+            let res = maintenance::set_startup_item_enabled(&id, enable);
+            let items = maintenance::list_startup_items();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.startup_items = items;
+                match res {
+                    Ok(()) => {
+                        guard.banner_message = Some((
+                            format!(
+                                "Elemento de inicio '{}' {}.",
+                                id,
+                                if enable { "activado" } else { "desactivado" }
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        guard.banner_message =
+                            Some((format!("Error actualizando inicio: {err}"), true));
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn clean_temp_target(
+        &mut self,
+        path: std::path::PathBuf,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let bridge = Arc::clone(&self.bridge);
+        thread::spawn(move || {
+            let res = maintenance::clean_temp_dir(&path);
+            let caches = maintenance::scan_temp_caches();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.temp_caches = caches;
+                match res {
+                    Ok(rep) => {
+                        let mb = rep.freed_bytes as f64 / (1024.0 * 1024.0);
+                        guard.banner_message = Some((
+                            format!(
+                                "Limpieza completada en '{}': {:.1} MB liberados ({} archivos; {} en uso omitidos).",
+                                label, mb, rep.removed_files, rep.skipped_locked
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        guard.banner_message =
+                            Some((format!("Error limpiando temporales: {err}"), true));
+                    }
+                }
             }
         });
         cx.notify();
@@ -698,6 +805,8 @@ impl HardwareForgeApp {
                         this.active_tab = tab;
                         if tab == ActiveTab::Profiles || tab == ActiveTab::Snapshots {
                             this.request_system_refresh(cx);
+                        } else if tab == ActiveTab::Maintenance {
+                            this.refresh_maintenance(cx);
                         }
                         cx.notify();
                     }))
@@ -850,7 +959,11 @@ impl HardwareForgeApp {
             )
     }
 
-    fn render_dashboard(&self, hw: &Option<HardwareSnapshot>) -> impl IntoElement {
+    fn render_dashboard(
+        &self,
+        hw: &Option<HardwareSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(snap) = hw else {
             return div()
                 .p(px(24.))
@@ -1132,6 +1245,10 @@ impl HardwareForgeApp {
                                 snap.extras.disk_health_summary.clone(),
                             ))
                             .child(components::ledger_row(
+                                "Enlace de Red",
+                                snap.extras.link_speed_summary.clone(),
+                            ))
+                            .child(components::ledger_row(
                                 "Diagnóstico rápido",
                                 snap.health_notes
                                     .first()
@@ -1163,11 +1280,124 @@ impl HardwareForgeApp {
                             .child(net_col),
                     ),
             )
+            // Top resource-consuming processes panel
+            .child({
+                let procs = match self.process_sort {
+                    ProcessSort::Ram => &snap.top_processes_ram,
+                    ProcessSort::Cpu => &snap.top_processes_cpu,
+                };
+                let mut proc_rows = div().w_full().min_w_0().flex().flex_col();
+                for p in procs {
+                    proc_rows = proc_rows.child(components::ledger_row(
+                        format!("{} (PID {})", p.name, p.pid),
+                        format!("{:.0} MB RAM · {:.1}% CPU", p.memory_mb, p.cpu_percent),
+                    ));
+                }
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Cuellos de botella — Top 8 Procesos"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("sort-proc-ram")
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .bg(if self.process_sort == ProcessSort::Ram {
+                                                rgb(theme::ACCENT_CYAN_BG)
+                                            } else {
+                                                rgb(theme::BG_CONTROL)
+                                            })
+                                            .border_1()
+                                            .border_color(
+                                                if self.process_sort == ProcessSort::Ram {
+                                                    rgb(theme::ACCENT_CYAN)
+                                                } else {
+                                                    rgb(theme::BORDER_HAIRLINE)
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.process_sort = ProcessSort::Ram;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                                    .child("Por RAM"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sort-proc-cpu")
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .bg(if self.process_sort == ProcessSort::Cpu {
+                                                rgb(theme::ACCENT_CYAN_BG)
+                                            } else {
+                                                rgb(theme::BG_CONTROL)
+                                            })
+                                            .border_1()
+                                            .border_color(
+                                                if self.process_sort == ProcessSort::Cpu {
+                                                    rgb(theme::ACCENT_CYAN)
+                                                } else {
+                                                    rgb(theme::BORDER_HAIRLINE)
+                                                },
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.process_sort = ProcessSort::Cpu;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                                    .child("Por CPU"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(proc_rows)
+            })
     }
 
     fn render_tests(
         &self,
         results: &HashMap<TestKind, TestResult>,
+        previous_scores: &HashMap<TestKind, HistoryEntry>,
         progress: &Option<TestProgress>,
         suite_running: bool,
         cx: &mut Context<Self>,
@@ -1324,7 +1554,34 @@ impl HardwareForgeApp {
                                     .items_center()
                                     .gap(px(10.))
                                     .when_some(res, |el, r| {
-                                        el.child(
+                                        let delta = r.numeric_score.and_then(|cur| {
+                                            previous_scores.get(&kind).and_then(|prev| {
+                                                BenchmarkHistory::format_delta(
+                                                    kind, prev.score, cur,
+                                                )
+                                            })
+                                        });
+                                        el.when_some(delta, |inner, (delta_txt, improved)| {
+                                            inner.child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(3.))
+                                                    .rounded(px(4.))
+                                                    .bg(if improved {
+                                                        rgb(0x0D2B22)
+                                                    } else {
+                                                        rgb(0x2E220B)
+                                                    })
+                                                    .text_size(px(11.))
+                                                    .text_color(if improved {
+                                                        rgb(theme::STATUS_PASS)
+                                                    } else {
+                                                        rgb(theme::STATUS_WARN)
+                                                    })
+                                                    .child(delta_txt),
+                                            )
+                                        })
+                                        .child(
                                             div()
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::BOLD)
@@ -1444,7 +1701,72 @@ impl HardwareForgeApp {
                             .flex_shrink_0()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("mode-quick-btn")
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if self.stress_mode == StressMode::Quick {
+                                        rgb(theme::BG_CONTROL_HOVER)
+                                    } else {
+                                        rgb(theme::BG_CONTROL)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.stress_mode == StressMode::Quick {
+                                        rgb(theme::ACCENT_CYAN)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stress_mode = StressMode::Quick;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(StressMode::Quick.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("mode-burnin-btn")
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if self.stress_mode == StressMode::BurnIn {
+                                        rgb(0x2E220B)
+                                    } else {
+                                        rgb(theme::BG_CONTROL)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.stress_mode == StressMode::BurnIn {
+                                        rgb(theme::STATUS_WARN)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stress_mode = StressMode::BurnIn;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if self.stress_mode == StressMode::BurnIn {
+                                                rgb(theme::STATUS_WARN)
+                                            } else {
+                                                rgb(theme::TEXT_SECONDARY)
+                                            })
+                                            .child(StressMode::BurnIn.label()),
+                                    ),
+                            )
                             .when(any_running, |el| {
                                 el.child(
                                     div()
@@ -1932,6 +2254,316 @@ impl HardwareForgeApp {
             .child(cmd_preview)
     }
 
+    fn render_maintenance(
+        &self,
+        startup_items: &[StartupItem],
+        temp_caches: &[TempCacheTarget],
+        loading: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut cache_rows = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
+        if temp_caches.is_empty() {
+            cache_rows = cache_rows.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(if loading {
+                        "Escaneando cachés temporales..."
+                    } else {
+                        "No se encontraron carpetas temporales escaneables."
+                    }),
+            );
+        } else {
+            for target in temp_caches {
+                let clean_path = target.path.clone();
+                let clean_label = target.label.clone();
+                cache_rows = cache_rows.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(target.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(format!(
+                                            "{} · {} archivos",
+                                            target.path.display(),
+                                            target.file_count
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::ACCENT_CYAN))
+                                        .child(format!("{:.1} MB", target.size_mb())),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("clean-{}", target.id)))
+                                        .px(px(12.))
+                                        .py(px(6.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(rgb(theme::BG_CONTROL))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.clean_temp_target(
+                                                clean_path.clone(),
+                                                clean_label.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child("Limpiar"),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut startup_rows = div().w_full().min_w_0().flex().flex_col();
+        if startup_items.is_empty() {
+            startup_rows = startup_rows.child(
+                div()
+                    .py(px(10.))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(if loading {
+                        "Auditando programas de inicio..."
+                    } else {
+                        "No se detectaron entradas de inicio de usuario."
+                    }),
+            );
+        } else {
+            for item in startup_items {
+                let item_id = item.id.clone();
+                let next_enabled = !item.enabled;
+                startup_rows = startup_rows.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if item.enabled {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            rgb(theme::TEXT_MUTED)
+                                        })
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(item.detail.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("startup-{}", item.id)))
+                                .flex_shrink_0()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .bg(if item.enabled {
+                                    rgb(theme::BG_CONTROL)
+                                } else {
+                                    rgb(theme::ACCENT_CYAN_BG)
+                                })
+                                .border_1()
+                                .border_color(if item.enabled {
+                                    rgb(theme::STATUS_WARN)
+                                } else {
+                                    rgb(theme::ACCENT_CYAN)
+                                })
+                                .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_startup_item(item_id.clone(), next_enabled, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if item.enabled {
+                                            rgb(theme::STATUS_WARN)
+                                        } else {
+                                            rgb(theme::ACCENT_CYAN)
+                                        })
+                                        .child(if item.enabled {
+                                            "Desactivar"
+                                        } else {
+                                            "Reactivar"
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Mantenimiento y Arranque"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Auditá programas de inicio de forma reversible y liberá archivos temporales seguros (sin tocar archivos personales)."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rescan-maintenance-btn")
+                            .flex_shrink_0()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_maintenance(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(if loading {
+                                        "Escaneando..."
+                                    } else {
+                                        "Re-escanear"
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Limpieza segura de temporales"),
+                    )
+                    .child(cache_rows),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme::BG_PANEL))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Programas al inicio (Startup Apps — reversible)"),
+                    )
+                    .child(startup_rows),
+            )
+    }
+
     fn render_snapshots(
         &self,
         system_state: &Option<SystemSettingsState>,
@@ -2324,6 +2956,12 @@ impl HardwareForgeApp {
     }
 }
 
+fn persist_benchmark_result(result: &TestResult) {
+    let mut history = BenchmarkHistory::load();
+    history.record(result);
+    let _ = history.save_to(&BenchmarkHistory::default_path());
+}
+
 fn spawn_system_state_refresh(
     adapter: Arc<dyn SystemAdapter>,
     optimizer: Arc<Optimizer>,
@@ -2351,8 +2989,12 @@ impl Render for HardwareForgeApp {
             applying,
             snapshots,
             test_results,
+            previous_scores,
             active_progress,
             suite_running,
+            startup_items,
+            temp_caches,
+            maintenance_loading,
             update_status,
             available,
             busy,
@@ -2365,8 +3007,12 @@ impl Render for HardwareForgeApp {
                 g.applying_changes,
                 g.snapshots.clone(),
                 g.test_results.clone(),
+                g.previous_scores.clone(),
                 g.active_progress.clone(),
                 g.suite_running,
+                g.startup_items.clone(),
+                g.temp_caches.clone(),
+                g.maintenance_loading,
                 g.update_status.clone(),
                 g.available_update.clone(),
                 g.updater_busy,
@@ -2379,7 +3025,11 @@ impl Render for HardwareForgeApp {
                 false,
                 Vec::new(),
                 HashMap::new(),
+                HashMap::new(),
                 None,
+                false,
+                Vec::new(),
+                Vec::new(),
                 false,
                 None,
                 None,
@@ -2389,12 +3039,21 @@ impl Render for HardwareForgeApp {
         };
 
         let content = match self.active_tab {
-            ActiveTab::Dashboard => self.render_dashboard(&hw).into_any_element(),
+            ActiveTab::Dashboard => self.render_dashboard(&hw, cx).into_any_element(),
             ActiveTab::Tests => self
-                .render_tests(&test_results, &active_progress, suite_running, cx)
+                .render_tests(
+                    &test_results,
+                    &previous_scores,
+                    &active_progress,
+                    suite_running,
+                    cx,
+                )
                 .into_any_element(),
             ActiveTab::Profiles => self
                 .render_profiles(&system_state, system_loading, applying, cx)
+                .into_any_element(),
+            ActiveTab::Maintenance => self
+                .render_maintenance(&startup_items, &temp_caches, maintenance_loading, cx)
                 .into_any_element(),
             ActiveTab::Snapshots => self
                 .render_snapshots(&system_state, &snapshots, cx)

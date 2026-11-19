@@ -7,7 +7,7 @@
 use crate::platform::{HardwareExtras, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use sysinfo::{Components, Disks, Networks, System};
+use sysinfo::{Components, Disks, Networks, ProcessesToUpdate, System};
 
 /// Maximum number of historical samples retained for live telemetry charts.
 pub const HISTORY_CAPACITY: usize = 60;
@@ -51,6 +51,15 @@ pub struct NetworkSnapshot {
     pub total_tx_mb: f64,
 }
 
+/// Summary of a top resource-consuming OS process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessSummary {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_mb: f64,
+}
+
 /// Immutable telemetry snapshot consumed by the GPUI views.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
@@ -71,6 +80,8 @@ pub struct HardwareSnapshot {
     pub max_temp_celsius: Option<f32>,
     pub disks: Vec<DiskSnapshot>,
     pub networks: Vec<NetworkSnapshot>,
+    pub top_processes_ram: Vec<ProcessSummary>,
+    pub top_processes_cpu: Vec<ProcessSummary>,
     pub extras: HardwareExtras,
     pub cpu_history: Vec<f32>,
     pub ram_history: Vec<f32>,
@@ -116,6 +127,7 @@ impl TelemetryCollector {
     pub fn sample(&mut self) -> HardwareSnapshot {
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
+        self.system.refresh_processes(ProcessesToUpdate::All, true);
         self.disks.refresh(true);
         self.networks.refresh(true);
         self.components.refresh(true);
@@ -200,6 +212,24 @@ impl TelemetryCollector {
             })
             .collect();
 
+        let mut all_procs: Vec<ProcessSummary> = self
+            .system
+            .processes()
+            .values()
+            .map(|p| ProcessSummary {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu_percent: p.cpu_usage(),
+                memory_mb: p.memory() as f64 / (1024.0 * 1024.0),
+            })
+            .collect();
+
+        all_procs.sort_by(|a, b| b.memory_mb.total_cmp(&a.memory_mb));
+        let top_processes_ram: Vec<ProcessSummary> = all_procs.iter().take(8).cloned().collect();
+
+        all_procs.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+        let top_processes_cpu: Vec<ProcessSummary> = all_procs.into_iter().take(8).collect();
+
         let (health_score, health_status, health_notes) =
             compute_health_score(ram_usage_percent, max_temp_celsius, &disks);
 
@@ -221,6 +251,8 @@ impl TelemetryCollector {
             max_temp_celsius,
             disks,
             networks,
+            top_processes_ram,
+            top_processes_cpu,
             extras: self.extras.clone(),
             cpu_history: self.cpu_history.iter().copied().collect(),
             ram_history: self.ram_history.iter().copied().collect(),
