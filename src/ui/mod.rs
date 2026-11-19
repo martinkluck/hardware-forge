@@ -16,18 +16,21 @@
 pub mod components;
 pub mod theme;
 
+use crate::benchmarks::dns::{self, DnsProviderResult};
+use crate::benchmarks::heavy::{self, HeavyBenchmarkReport, HeavyProgress};
 use crate::benchmarks::history::{BenchmarkHistory, HistoryEntry};
+use crate::benchmarks::peripherals::{self, AudioChannel, MousePollingTracker};
 use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
-use crate::hardware::{HardwareSnapshot, HealthStatus, TelemetryCollector};
+use crate::hardware::{self, HardwareSnapshot, HealthStatus, TelemetryCollector};
 use crate::maintenance::{self, StartupItem, TempCacheTarget};
 use crate::optimizer::{ConfigSnapshot, Optimizer};
 use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSettingsState};
-use crate::profiles::{self, ProfileKind, Recommendation};
+use crate::profiles::{self, CustomProfileSettings, ProfileKind, Recommendation};
 use crate::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, UpdateInfo};
 use gpui::{
-    App, Context, FontWeight, Image, ImageFormat, IntoElement, SharedString, Window, div, img,
-    prelude::*, px, rgb,
+    App, Context, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent,
+    MouseMoveEvent, SharedString, Window, div, img, prelude::*, px, rgb,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +93,10 @@ struct AsyncBridge {
     previous_scores: HashMap<TestKind, HistoryEntry>,
     active_progress: Option<TestProgress>,
     suite_running: bool,
+    heavy_progress: Option<HeavyProgress>,
+    heavy_report: Option<HeavyBenchmarkReport>,
+    dns_results: Vec<DnsProviderResult>,
+    dns_running: bool,
     startup_items: Vec<StartupItem>,
     temp_caches: Vec<TempCacheTarget>,
     maintenance_loading: bool,
@@ -103,7 +110,12 @@ struct AsyncBridge {
 pub struct HardwareForgeApp {
     active_tab: ActiveTab,
     process_sort: ProcessSort,
+    confirm_kill_pid: Option<u32>,
     stress_mode: StressMode,
+    mouse_tracker: MousePollingTracker,
+    last_keys: Vec<String>,
+    dead_pixel_stage: Option<usize>,
+    focus_handle: FocusHandle,
     adapter: Arc<dyn SystemAdapter>,
     optimizer: Arc<Optimizer>,
     config: AppConfig,
@@ -179,7 +191,13 @@ impl HardwareForgeApp {
             loop {
                 let fast = tick_bridge
                     .lock()
-                    .map(|g| g.active_progress.is_some() || g.system_loading || g.applying_changes)
+                    .map(|g| {
+                        g.active_progress.is_some()
+                            || g.heavy_progress.is_some()
+                            || g.dns_running
+                            || g.system_loading
+                            || g.applying_changes
+                    })
                     .unwrap_or(false);
                 let interval = if fast {
                     Duration::from_millis(150)
@@ -201,7 +219,12 @@ impl HardwareForgeApp {
         Self {
             active_tab: ActiveTab::Dashboard,
             process_sort: ProcessSort::Ram,
+            confirm_kill_pid: None,
             stress_mode: StressMode::Quick,
+            mouse_tracker: MousePollingTracker::default(),
+            last_keys: Vec::new(),
+            dead_pixel_stage: None,
+            focus_handle: cx.focus_handle(),
             adapter,
             optimizer,
             config,
@@ -221,7 +244,11 @@ impl HardwareForgeApp {
         }
         let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
         if let Some(state) = state {
-            let recs = profiles::evaluate_profile(self.config.active_profile, &state);
+            let recs = profiles::evaluate_profile_with_custom(
+                self.config.active_profile,
+                &self.config.custom_profile,
+                &state,
+            );
             self.selected_keys = recs
                 .iter()
                 .filter(|r| !r.already_optimal)
@@ -235,7 +262,11 @@ impl HardwareForgeApp {
         self.config.active_profile = profile;
         let _ = self.config.save();
         if let Some(state) = self.bridge.lock().ok().and_then(|g| g.system_state.clone()) {
-            let recs = profiles::evaluate_profile(profile, &state);
+            let recs = profiles::evaluate_profile_with_custom(
+                profile,
+                &self.config.custom_profile,
+                &state,
+            );
             self.selected_keys = recs
                 .iter()
                 .filter(|r| !r.already_optimal)
@@ -271,7 +302,13 @@ impl HardwareForgeApp {
     fn evaluate_current(&self, state: &Option<SystemSettingsState>) -> Vec<Recommendation> {
         state
             .as_ref()
-            .map(|s| profiles::evaluate_profile(self.config.active_profile, s))
+            .map(|s| {
+                profiles::evaluate_profile_with_custom(
+                    self.config.active_profile,
+                    &self.config.custom_profile,
+                    s,
+                )
+            })
             .unwrap_or_default()
     }
 
@@ -299,7 +336,11 @@ impl HardwareForgeApp {
         let Some(state) = state else {
             return;
         };
-        let recs = profiles::evaluate_profile(self.config.active_profile, &state);
+        let recs = profiles::evaluate_profile_with_custom(
+            self.config.active_profile,
+            &self.config.custom_profile,
+            &state,
+        );
         let changes: Vec<_> = recs
             .iter()
             .filter(|r| !r.already_optimal && self.selected_keys.contains(&r.key))
@@ -581,10 +622,13 @@ impl HardwareForgeApp {
 
     fn cancel_tests(&mut self, cx: &mut Context<Self>) {
         self.cancel_flag.store(true, Ordering::Relaxed);
-        if let Ok(mut guard) = self.bridge.lock()
-            && let Some(prog) = &mut guard.active_progress
-        {
-            prog.stage = "Cancelando...".into();
+        if let Ok(mut guard) = self.bridge.lock() {
+            if let Some(prog) = &mut guard.active_progress {
+                prog.stage = "Cancelando...".into();
+            }
+            if let Some(hp) = &mut guard.heavy_progress {
+                hp.stage_label = "Cancelando Suite Pesada...".into();
+            }
         }
         cx.notify();
     }
@@ -658,6 +702,255 @@ impl HardwareForgeApp {
         {
             let _ = std::process::Command::new("explorer").arg(&dir).spawn();
         }
+    }
+
+    fn cycle_custom_setting(&mut self, key: SettingKey, cx: &mut Context<Self>) {
+        self.config.custom_profile.cycle_setting(key);
+        let _ = self.config.save();
+        self.selected_keys.insert(key);
+        cx.notify();
+    }
+
+    fn export_custom_profile(&mut self, cx: &mut Context<Self>) {
+        let base = dirs::desktop_dir()
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join("hardware-forge-profile.json");
+        let res = serde_json::to_string_pretty(&self.config.custom_profile)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| std::fs::write(&path, json).map_err(anyhow::Error::from));
+        if let Ok(mut guard) = self.bridge.lock() {
+            match res {
+                Ok(()) => {
+                    guard.banner_message = Some((
+                        format!("Perfil personalizado exportado en: {}", path.display()),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    guard.banner_message = Some((format!("Error exportando perfil: {err}"), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_custom_profile(&mut self, cx: &mut Context<Self>) {
+        let base = dirs::desktop_dir()
+            .or_else(dirs::document_dir)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join("hardware-forge-profile.json");
+        let res = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| {
+                serde_json::from_str::<CustomProfileSettings>(&raw).map_err(anyhow::Error::from)
+            });
+        match res {
+            Ok(imported) => {
+                self.config.custom_profile = imported;
+                self.select_profile(ProfileKind::Custom, cx);
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message =
+                        Some((format!("Perfil importado desde {}", path.display()), false));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((
+                        format!("No se pudo importar '{}': {err}", path.display()),
+                        true,
+                    ));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_heavy_suite(&mut self, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        let cancel = Arc::clone(&self.cancel_flag);
+        cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.heavy_progress.is_some() || guard.active_progress.is_some() {
+                return;
+            }
+            guard.heavy_progress = Some(HeavyProgress {
+                percent: 2,
+                stage_label: "Preparando Suite Pesada...".into(),
+            });
+        }
+        thread::spawn(move || {
+            let prog_bridge = Arc::clone(&bridge);
+            let report = heavy::run_heavy_suite(&cancel, move |pct, label| {
+                if let Ok(mut guard) = prog_bridge.lock() {
+                    guard.heavy_progress = Some(HeavyProgress {
+                        percent: pct,
+                        stage_label: label.to_string(),
+                    });
+                }
+            });
+            if let Ok(mut guard) = bridge.lock() {
+                guard.heavy_report = Some(report);
+                guard.heavy_progress = None;
+            }
+        });
+        cx.notify();
+    }
+
+    fn start_dns_benchmark(&mut self, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.dns_running {
+                return;
+            }
+            guard.dns_running = true;
+        }
+        thread::spawn(move || {
+            let results = dns::run_dns_benchmark();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.dns_results = results;
+                guard.dns_running = false;
+            }
+        });
+        cx.notify();
+    }
+
+    fn apply_dns_servers(
+        &mut self,
+        servers_csv: String,
+        provider_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
+        let Some(state) = state else {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.banner_message = Some((
+                    "Esperá un segundo a que termine de leerse el estado del sistema.".into(),
+                    true,
+                ));
+            }
+            cx.notify();
+            return;
+        };
+        let change = crate::platform::SettingChange {
+            key: SettingKey::DnsServers,
+            previous_value: state.dns_servers.clone(),
+            target_value: servers_csv.clone(),
+            network_service: state.primary_network_service.clone(),
+        };
+        let adapter = Arc::clone(&self.adapter);
+        let optimizer = Arc::clone(&self.optimizer);
+        let bridge = Arc::clone(&self.bridge);
+        let profile = self.config.active_profile;
+
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.applying_changes {
+                return;
+            }
+            guard.applying_changes = true;
+            guard.banner_message = Some((
+                format!("Aplicando DNS {provider_name} ({servers_csv}) con backup automático..."),
+                false,
+            ));
+        }
+
+        thread::spawn(move || {
+            let res = optimizer.apply_changes(adapter.as_ref(), profile, &state, &[change]);
+            let refreshed = adapter.read_system_state().ok();
+            let snaps = optimizer.list_snapshots().unwrap_or_default();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.applying_changes = false;
+                if let Some(s) = refreshed {
+                    guard.system_state = Some(s);
+                }
+                guard.snapshots = snaps;
+                match res {
+                    Ok((snap, rep)) if rep.succeeded => {
+                        guard.banner_message = Some((
+                            format!(
+                                "DNS actualizado a {provider_name} ({servers_csv}). Snapshot: {}",
+                                snap.id
+                            ),
+                            false,
+                        ));
+                    }
+                    Ok((_, rep)) => {
+                        guard.banner_message = Some((
+                            format!(
+                                "Aplicación de DNS cancelada o con error: {}",
+                                rep.stderr.trim()
+                            ),
+                            true,
+                        ));
+                    }
+                    Err(err) => {
+                        guard.banner_message = Some((format!("Error aplicando DNS: {err}"), true));
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn export_report_html(&mut self, cx: &mut Context<Self>) {
+        let (hw, results, heavy) = match self.bridge.lock() {
+            Ok(g) => (
+                g.latest_hardware.clone(),
+                g.test_results.clone(),
+                g.heavy_report.clone(),
+            ),
+            Err(_) => return,
+        };
+        match benchmarks::export_report_html(hw.as_ref(), &results, heavy.as_ref()) {
+            Ok(path) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((
+                        format!(
+                            "Reporte HTML (listo para imprimir/PDF) guardado en: {}",
+                            path.display()
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message =
+                        Some((format!("Error exportando reporte HTML: {err}"), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_or_confirm_kill(&mut self, pid: u32, name: String, cx: &mut Context<Self>) {
+        if self.confirm_kill_pid == Some(pid) {
+            self.confirm_kill_pid = None;
+            let res = hardware::terminate_process(pid, &name);
+            if let Ok(mut guard) = self.bridge.lock() {
+                match res {
+                    Ok(()) => {
+                        guard.banner_message =
+                            Some((format!("Proceso '{name}' (PID {pid}) cerrado."), false));
+                    }
+                    Err(err) => {
+                        guard.banner_message = Some((format!("{err}"), true));
+                    }
+                }
+            }
+        } else {
+            self.confirm_kill_pid = Some(pid);
+        }
+        cx.notify();
+    }
+
+    fn play_audio(&mut self, channel: AudioChannel, cx: &mut Context<Self>) {
+        if let Err(err) = peripherals::play_test_tone(channel)
+            && let Ok(mut guard) = self.bridge.lock()
+        {
+            guard.banner_message = Some((format!("Error de audio: {err}"), true));
+        }
+        cx.notify();
     }
 
     fn export_report(&mut self, cx: &mut Context<Self>) {
@@ -803,6 +1096,7 @@ impl HardwareForgeApp {
                     .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
+                        this.confirm_kill_pid = None;
                         if tab == ActiveTab::Profiles || tab == ActiveTab::Snapshots {
                             this.request_system_refresh(cx);
                         } else if tab == ActiveTab::Maintenance {
@@ -1280,7 +1574,7 @@ impl HardwareForgeApp {
                             .child(net_col),
                     ),
             )
-            // Top resource-consuming processes panel
+            // Top resource-consuming processes panel with safe termination & session prep
             .child({
                 let procs = match self.process_sort {
                     ProcessSort::Ram => &snap.top_processes_ram,
@@ -1288,10 +1582,120 @@ impl HardwareForgeApp {
                 };
                 let mut proc_rows = div().w_full().min_w_0().flex().flex_col();
                 for p in procs {
-                    proc_rows = proc_rows.child(components::ledger_row(
-                        format!("{} (PID {})", p.name, p.pid),
-                        format!("{:.0} MB RAM · {:.1}% CPU", p.memory_mb, p.cpu_percent),
-                    ));
+                    let pid = p.pid;
+                    let name = p.name.clone();
+                    let protected = hardware::is_protected_process(&p.name);
+                    let heavy_consumer =
+                        !protected && (p.memory_mb > 500.0 || p.cpu_percent > 25.0);
+                    let confirming = self.confirm_kill_pid == Some(pid);
+
+                    proc_rows = proc_rows.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(12.))
+                            .py(px(7.))
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!("{} (PID {})", p.name, p.pid)),
+                                    )
+                                    .when(heavy_consumer, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(0x2E220B))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme::STATUS_WARN))
+                                                .child("Alto consumo"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(format!(
+                                                "{:.0} MB · {:.1}% CPU",
+                                                p.memory_mb, p.cpu_percent
+                                            )),
+                                    )
+                                    .child(if protected {
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(0x141820))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("Protegido")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(SharedString::from(format!("kill-{pid}")))
+                                            .px(px(9.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .bg(if confirming {
+                                                rgb(0x2F1215)
+                                            } else {
+                                                rgb(theme::BG_CONTROL)
+                                            })
+                                            .border_1()
+                                            .border_color(if confirming {
+                                                rgb(theme::STATUS_FAIL)
+                                            } else {
+                                                rgb(theme::BORDER_HAIRLINE)
+                                            })
+                                            .hover(|s| s.bg(rgb(0x2F1215)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.request_or_confirm_kill(pid, name.clone(), cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if confirming {
+                                                        rgb(theme::STATUS_FAIL)
+                                                    } else {
+                                                        rgb(theme::TEXT_SECONDARY)
+                                                    })
+                                                    .child(if confirming {
+                                                        "Confirmar"
+                                                    } else {
+                                                        "Cerrar"
+                                                    }),
+                                            )
+                                            .into_any_element()
+                                    }),
+                            ),
+                    );
                 }
                 div()
                     .w_full()
@@ -1394,15 +1798,21 @@ impl HardwareForgeApp {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tests(
         &self,
+        hw: &Option<HardwareSnapshot>,
         results: &HashMap<TestKind, TestResult>,
         previous_scores: &HashMap<TestKind, HistoryEntry>,
         progress: &Option<TestProgress>,
         suite_running: bool,
+        heavy_progress: &Option<HeavyProgress>,
+        heavy_report: &Option<HeavyBenchmarkReport>,
+        dns_results: &[DnsProviderResult],
+        dns_running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let any_running = progress.is_some() || suite_running;
+        let any_running = progress.is_some() || suite_running || heavy_progress.is_some();
         let mut rows = div().flex().flex_col().gap(px(10.));
 
         for kind in TestKind::ALL {
@@ -1794,7 +2204,7 @@ impl HardwareForgeApp {
                             .child(
                                 div()
                                     .id("export-report-btn")
-                                    .px(px(13.))
+                                    .px(px(12.))
                                     .py(px(9.))
                                     .rounded(px(6.))
                                     .cursor_pointer()
@@ -1811,6 +2221,28 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child("Exportar .md"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("export-html-btn")
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_report_html(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::ACCENT_CYAN))
+                                            .child("Reporte HTML/PDF"),
                                     ),
                             )
                             .child(
@@ -1841,7 +2273,625 @@ impl HardwareForgeApp {
                             ),
                     ),
             )
+            .when(
+                any_running && self.stress_mode == StressMode::BurnIn,
+                |el| {
+                    if let Some(snap) = hw {
+                        let temp = snap
+                            .max_temp_celsius
+                            .map(|t| format!("{t:.1} °C"))
+                            .unwrap_or_else(|| "N/D".into());
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(14.))
+                                .rounded(px(8.))
+                                .bg(rgb(theme::BG_PANEL))
+                                .border_1()
+                                .border_color(rgb(theme::STATUS_WARN))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::STATUS_WARN))
+                                                .child("Curva Térmica y Carga en Vivo (Burn-in 30 s)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(format!(
+                                                    "CPU {:.1}% · Temp máx.: {temp}",
+                                                    snap.cpu_usage_percent
+                                                )),
+                                        ),
+                                )
+                                .child(components::telemetry_bars(
+                                    &snap.cpu_history,
+                                    rgb(theme::STATUS_WARN),
+                                    56.0,
+                                )),
+                        )
+                    } else {
+                        el
+                    }
+                },
+            )
             .child(rows)
+            // Optional Heavy Workstation Suite (CPU Scaling + AI GEMM + 3D Raytracing + Compilation)
+            .child(self.render_heavy_suite_panel(heavy_progress, heavy_report, cx))
+            // Parallel DNS Benchmark & 1-click winner apply
+            .child(self.render_dns_benchmark_panel(dns_results, dns_running, cx))
+            // Interactive Peripherals (Mouse Polling Hz, Audio L/R, Monitor Dead Pixels, Keyboard)
+            .child(self.render_peripherals_panel(cx))
+    }
+
+    fn render_heavy_suite_panel(
+        &self,
+        heavy_progress: &Option<HeavyProgress>,
+        heavy_report: &Option<HeavyBenchmarkReport>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let running = heavy_progress.is_some();
+        let mut stage_rows = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
+        if let Some(rep) = heavy_report {
+            for st in &rep.stages {
+                stage_rows = stage_rows.child(components::ledger_row(
+                    format!("{} ({})", st.title, st.detail),
+                    format!("{} · {} pts", st.primary_metric, st.score_points),
+                ));
+            }
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(16.))
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_PANEL))
+            .border_1()
+            .border_color(if running {
+                rgb(theme::STATUS_WARN)
+            } else {
+                rgb(theme::BORDER_HAIRLINE)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Suite Pesada Opcional — Workstation Power Benchmark"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Prueba intensiva de CPU Single/Multi-Core (FP64), Inferencia IA (GEMM FP32 + INT8), Raytracing 3D (960x540) y Simulación de Compilación."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .when_some(heavy_report.as_ref(), |el, rep| {
+                                el.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(theme::ACCENT_CYAN_BG))
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(theme::ACCENT_CYAN))
+                                        .child(format!("Power Score: {}", rep.total_power_score)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("run-heavy-suite-btn")
+                                    .px(px(14.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(0x2E220B))
+                                    .border_1()
+                                    .border_color(rgb(theme::STATUS_WARN))
+                                    .hover(|s| s.bg(rgb(0x3D2E10)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_heavy_suite(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::STATUS_WARN))
+                                            .child(if running {
+                                                "Ejecutando carga intensa..."
+                                            } else {
+                                                "Ejecutar Suite Pesada"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .when_some(heavy_progress.as_ref(), |el, hp| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::STATUS_WARN))
+                                .child(format!("{} ({}%)", hp.stage_label, hp.percent)),
+                        )
+                        .child(components::progress_bar(
+                            hp.percent as f32,
+                            rgb(theme::STATUS_WARN),
+                        )),
+                )
+            })
+            .when(heavy_report.is_some(), |el| el.child(stage_rows))
+    }
+
+    fn render_dns_benchmark_panel(
+        &self,
+        dns_results: &[DnsProviderResult],
+        dns_running: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut rows = div().w_full().min_w_0().flex().flex_col();
+        for (idx, item) in dns_results.iter().enumerate() {
+            let servers = item.servers_csv.clone();
+            let name = item.name.clone();
+            let ms_label = item
+                .avg_ms
+                .map(|m| format!("{m:.1} ms"))
+                .unwrap_or_else(|| "Sin respuesta".into());
+
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if idx == 0 && item.reachable {
+                                        rgb(theme::STATUS_PASS)
+                                    } else {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    })
+                                    .child(format!(
+                                        "{}. {} ({})",
+                                        idx + 1,
+                                        item.name,
+                                        item.servers_csv
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(item.note.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if idx == 0 && item.reachable {
+                                        rgb(theme::STATUS_PASS)
+                                    } else {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    })
+                                    .child(ms_label),
+                            )
+                            .when(item.reachable, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("apply-dns-{idx}")))
+                                        .px(px(10.))
+                                        .py(px(5.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(if idx == 0 {
+                                            rgb(theme::ACCENT_CYAN_BG)
+                                        } else {
+                                            rgb(theme::BG_CONTROL)
+                                        })
+                                        .border_1()
+                                        .border_color(if idx == 0 {
+                                            rgb(theme::ACCENT_CYAN)
+                                        } else {
+                                            rgb(theme::BORDER_HAIRLINE)
+                                        })
+                                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.apply_dns_servers(
+                                                servers.clone(),
+                                                name.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(if idx == 0 {
+                                                    "Aplicar ganador"
+                                                } else {
+                                                    "Aplicar"
+                                                }),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(16.))
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_PANEL))
+            .border_1()
+            .border_color(rgb(theme::BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Benchmark Inteligente de DNS"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Compara Cloudflare, Google, Quad9, AdGuard y OpenDNS desde tu red y aplica el más rápido con backup automático."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("run-dns-bench-btn")
+                            .flex_shrink_0()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_CYAN))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_dns_benchmark(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .child(if dns_running {
+                                        "Midiendo DNS..."
+                                    } else {
+                                        "Medir DNS más rápido"
+                                    }),
+                            ),
+                    ),
+            )
+            .when(!dns_results.is_empty(), |el| el.child(rows))
+    }
+
+    fn render_peripherals_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let keys_preview = if self.last_keys.is_empty() {
+            "Hacé clic en esta zona y presioná teclas para verificar respuesta...".to_string()
+        } else {
+            self.last_keys.join(" · ")
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(16.))
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_PANEL))
+            .border_1()
+            .border_color(rgb(theme::BORDER_HAIRLINE))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child("Test Interactivo de Periféricos (Mouse, Teclado, Monitor y Audio)"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .gap(px(12.))
+                    // Mouse polling rate pad
+                    .child(
+                        div()
+                            .id("mouse-polling-pad")
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(12.))
+                            .rounded(px(6.))
+                            .bg(rgb(0x0E1117))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .on_mouse_move(cx.listener(|this, _ev: &MouseMoveEvent, _, cx| {
+                                this.mouse_tracker.record_move();
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("Mouse Polling Rate"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reset-mouse-hz")
+                                            .cursor_pointer()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.mouse_tracker.reset();
+                                                cx.notify();
+                                            }))
+                                            .child("Reset"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .child(format!(
+                                        "{} Hz (pico {} Hz)",
+                                        self.mouse_tracker.live_hz(),
+                                        self.mouse_tracker.peak_hz
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("Mové el mouse en círculos dentro de este recuadro."),
+                            ),
+                    )
+                    // Keyboard tester
+                    .child(
+                        div()
+                            .id("keyboard-test-pad")
+                            .track_focus(&self.focus_handle)
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(12.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(0x0E1117))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                let label = ev.keystroke.key.clone();
+                                this.last_keys.push(label);
+                                if this.last_keys.len() > 10 {
+                                    this.last_keys.remove(0);
+                                }
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Teclado (detector de teclas)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::STATUS_PASS))
+                                    .child(keys_preview),
+                            ),
+                    ),
+            )
+            // Audio L/R + Monitor Dead Pixel Test buttons
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("audio-left-btn")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.play_audio(AudioChannel::Left, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Audio: Canal Izquierdo"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("audio-right-btn")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.play_audio(AudioChannel::Right, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Audio: Canal Derecho"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("audio-both-btn")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.play_audio(AudioChannel::Both, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Audio: Estéreo"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("monitor-dead-pixel-btn")
+                            .px(px(12.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::ACCENT_CYAN_BG))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_CYAN))
+                            .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dead_pixel_stage = Some(0);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Monitor: Test de Píxeles Muertos"),
+                            ),
+                    ),
+            )
     }
 
     fn render_profile_card(
@@ -1951,6 +3001,67 @@ impl HardwareForgeApp {
                     .gap(px(10.))
                     .child(self.render_profile_card(ProfileKind::Developer, cx))
                     .child(self.render_profile_card(ProfileKind::Gamer, cx)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(self.render_profile_card(ProfileKind::Custom, cx))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("export-custom-profile-btn")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_custom_profile(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child("Exportar perfil .json"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("import-custom-profile-btn")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_custom_profile(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::ACCENT_CYAN))
+                                            .child("Importar perfil .json"),
+                                    ),
+                            ),
+                    ),
             );
 
         let recommendations = self.evaluate_current(system_state);
@@ -2095,6 +3206,30 @@ impl HardwareForgeApp {
                                         })
                                         .child(rec.recommended_value.clone()),
                                 )
+                                .when(self.config.active_profile == ProfileKind::Custom, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!("cycle-{key:?}")))
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .bg(rgb(theme::BG_CONTROL))
+                                            .border_1()
+                                            .border_color(rgb(theme::ACCENT_CYAN))
+                                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cycle_custom_setting(key, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                                    .child("Cambiar"),
+                                            ),
+                                    )
+                                })
                                 .when(rec.already_optimal, |el| {
                                     el.child(components::status_pill(HealthStatus::Pass))
                                 }),
@@ -2982,6 +4117,58 @@ fn spawn_system_state_refresh(
 
 impl Render for HardwareForgeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Full-window solid color overlay for the interactive Dead-Pixel Monitor Test.
+        if let Some(stage) = self.dead_pixel_stage {
+            let colors: [(u32, &str, u32); 5] = [
+                (
+                    0x000000,
+                    "Negro (1/5) — clic para siguiente color",
+                    0x94A3B8,
+                ),
+                (
+                    0xFFFFFF,
+                    "Blanco (2/5) — clic para siguiente color",
+                    0x1E293B,
+                ),
+                (0xFF0000, "Rojo (3/5) — clic para siguiente color", 0xFFFFFF),
+                (
+                    0x00FF00,
+                    "Verde (4/5) — clic para siguiente color",
+                    0x0F172A,
+                ),
+                (0x0000FF, "Azul (5/5) — clic para salir", 0xFFFFFF),
+            ];
+            let (bg_hex, label, fg_hex) = colors[stage % colors.len()];
+            return div()
+                .id("dead-pixel-overlay")
+                .size_full()
+                .bg(rgb(bg_hex))
+                .cursor_pointer()
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(px(32.))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if stage + 1 >= colors.len() {
+                        this.dead_pixel_stage = None;
+                    } else {
+                        this.dead_pixel_stage = Some(stage + 1);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .rounded(px(6.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(fg_hex))
+                        .child(label),
+                )
+                .into_any_element();
+        }
+
         let (
             hw,
             system_state,
@@ -2992,6 +4179,10 @@ impl Render for HardwareForgeApp {
             previous_scores,
             active_progress,
             suite_running,
+            heavy_progress,
+            heavy_report,
+            dns_results,
+            dns_running,
             startup_items,
             temp_caches,
             maintenance_loading,
@@ -3010,6 +4201,10 @@ impl Render for HardwareForgeApp {
                 g.previous_scores.clone(),
                 g.active_progress.clone(),
                 g.suite_running,
+                g.heavy_progress.clone(),
+                g.heavy_report.clone(),
+                g.dns_results.clone(),
+                g.dns_running,
                 g.startup_items.clone(),
                 g.temp_caches.clone(),
                 g.maintenance_loading,
@@ -3028,6 +4223,10 @@ impl Render for HardwareForgeApp {
                 HashMap::new(),
                 None,
                 false,
+                None,
+                None,
+                Vec::new(),
+                false,
                 Vec::new(),
                 Vec::new(),
                 false,
@@ -3042,10 +4241,15 @@ impl Render for HardwareForgeApp {
             ActiveTab::Dashboard => self.render_dashboard(&hw, cx).into_any_element(),
             ActiveTab::Tests => self
                 .render_tests(
+                    &hw,
                     &test_results,
                     &previous_scores,
                     &active_progress,
                     suite_running,
+                    &heavy_progress,
+                    &heavy_report,
+                    &dns_results,
+                    dns_running,
                     cx,
                 )
                 .into_any_element(),
@@ -3119,6 +4323,7 @@ impl Render for HardwareForgeApp {
                             ),
                     ),
             )
+            .into_any_element()
     }
 }
 

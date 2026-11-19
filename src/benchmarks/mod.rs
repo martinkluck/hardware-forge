@@ -9,8 +9,12 @@
 //! - **Network**: multi-endpoint TCP latency, p95 jitter, packet loss, and DNS timing.
 //! - **Frame Pacing**: high-frequency timer & 60 Hz frame-budget stability check.
 
+pub mod dns;
+pub mod heavy;
 pub mod history;
+pub mod peripherals;
 
+use crate::benchmarks::heavy::HeavyBenchmarkReport;
 use crate::hardware::{HardwareSnapshot, HealthStatus};
 use anyhow::{Context, Result};
 use chrono::Local;
@@ -975,6 +979,136 @@ pub fn export_report_markdown(
     fs::write(&path, md)
         .with_context(|| format!("No se pudo guardar el reporte en {}", path.display()))?;
     Ok(path)
+}
+
+/// Exports a self-contained, print/PDF-ready HTML diagnostic report including
+/// live hardware specs, standard tests, and optional Heavy Suite results.
+pub fn export_report_html(
+    hw: Option<&HardwareSnapshot>,
+    results: &HashMap<TestKind, TestResult>,
+    heavy: Option<&HeavyBenchmarkReport>,
+) -> Result<PathBuf> {
+    let base_dir = dirs::desktop_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let path = base_dir.join(format!("HardwareForge-Reporte-{stamp}.html"));
+
+    let date_str = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let mut html = format!(
+        r#"<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<title>HardwareForge — Reporte de Diagnóstico</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0d0f12; color:#f1f5f9; margin:0; padding:32px; }}
+  .wrap {{ max-width:920px; margin:0 auto; }}
+  h1 {{ margin:0 0 4px 0; font-size:24px; color:#22d3ee; }}
+  .meta {{ color:#94a3b8; font-size:13px; margin-bottom:24px; }}
+  .card {{ background:#151921; border:1px solid #252c38; border-radius:8px; padding:18px; margin-bottom:18px; }}
+  h2 {{ margin:0 0 12px 0; font-size:15px; color:#f1f5f9; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  th, td {{ text-align:left; padding:8px 10px; border-bottom:1px solid #252c38; }}
+  th {{ color:#94a3b8; font-weight:600; }}
+  .badge {{ padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; }}
+  .pass {{ background:#0d2b22; color:#10b981; }}
+  .warn {{ background:#2e220b; color:#f59e0b; }}
+  .fail {{ background:#2f1215; color:#ef4444; }}
+  .score {{ font-size:28px; font-weight:700; color:#22d3ee; }}
+  @media print {{ body {{ background:#fff; color:#111; }} .card {{ background:#fff; border-color:#ccc; }} }}
+</style>
+</head>
+<body><div class="wrap">
+<h1>HardwareForge — Reporte Técnico de Diagnóstico</h1>
+<div class="meta">Generado el {date_str} · Listo para imprimir o guardar como PDF (Ctrl/Cmd + P)</div>
+"#
+    );
+
+    if let Some(snap) = hw {
+        html.push_str(&format!(
+            r#"<div class="card">
+<h2>Resumen del Equipo · Health Score: <span class="score">{}/100</span></h2>
+<table>
+  <tr><th>Equipo</th><td>{}</td><th>Sistema</th><td>{} {}</td></tr>
+  <tr><th>Procesador</th><td>{} ({}F / {}L · {} MHz)</td><th>Memoria RAM</th><td>{:.1} GB ({:.1} GB en uso · {})</td></tr>
+  <tr><th>GPU</th><td>{}</td><th>Almacenamiento</th><td>{}</td></tr>
+  <tr><th>Energía / Batería</th><td>{}</td><th>Enlace de Red</th><td>{}</td></tr>
+</table>
+</div>"#,
+            snap.health_score,
+            escape_html(&snap.hostname),
+            escape_html(&snap.os_name),
+            escape_html(&snap.os_version),
+            escape_html(&snap.cpu_brand),
+            snap.physical_cores,
+            snap.logical_cores,
+            snap.cpu_frequency_mhz,
+            snap.ram_total_gb,
+            snap.ram_used_gb,
+            escape_html(&snap.extras.ram_details),
+            escape_html(&snap.extras.gpu_summary),
+            escape_html(&snap.extras.disk_health_summary),
+            escape_html(&snap.extras.battery_summary),
+            escape_html(&snap.extras.link_speed_summary),
+        ));
+    }
+
+    html.push_str("<div class=\"card\"><h2>Pruebas Activas de Hardware</h2>");
+    if results.is_empty() {
+        html.push_str(
+            "<p style=\"color:#94a3b8\">No se ejecutaron pruebas estándar en esta sesión.</p>",
+        );
+    } else {
+        html.push_str("<table><tr><th>Prueba</th><th>Estado</th><th>Métrica</th><th>Diagnóstico</th><th>Duración</th></tr>");
+        for kind in TestKind::ALL {
+            if let Some(r) = results.get(&kind) {
+                let cls = match r.status {
+                    HealthStatus::Pass => "pass",
+                    HealthStatus::Warn => "warn",
+                    HealthStatus::Fail => "fail",
+                };
+                html.push_str(&format!(
+                    "<tr><td>{}</td><td><span class=\"badge {cls}\">{}</span></td><td><code>{}</code></td><td>{}</td><td>{} ms</td></tr>",
+                    escape_html(kind.title()),
+                    r.status.label(),
+                    escape_html(&r.primary_metric),
+                    escape_html(&r.why_verdict),
+                    r.duration_ms
+                ));
+            }
+        }
+        html.push_str("</table>");
+    }
+    html.push_str("</div>");
+
+    if let Some(h) = heavy {
+        html.push_str(&format!(
+            "<div class=\"card\"><h2>Suite Pesada (Workstation) · Power Score: <span class=\"score\">{}</span></h2><table><tr><th>Carga</th><th>Resultado</th><th>Detalle</th><th>Tiempo</th></tr>",
+            h.total_power_score
+        ));
+        for st in &h.stages {
+            html.push_str(&format!(
+                "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{} ms</td></tr>",
+                escape_html(&st.title),
+                escape_html(&st.primary_metric),
+                escape_html(&st.detail),
+                st.duration_ms
+            ));
+        }
+        html.push_str("</table></div>");
+    }
+
+    html.push_str("</div></body></html>");
+    fs::write(&path, html)
+        .with_context(|| format!("No se pudo guardar el reporte HTML en {}", path.display()))?;
+    Ok(path)
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn cancelled_result(kind: TestKind, start: Instant) -> TestResult {

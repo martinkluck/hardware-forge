@@ -32,6 +32,11 @@ impl SystemAdapter for MacOsAdapter {
             &["read", "NSGlobalDomain", "NSAppSleepDisabled"],
         )
         .unwrap_or_default();
+        let resize_time = run_stdout(
+            "defaults",
+            &["read", "NSGlobalDomain", "NSWindowResizeTime"],
+        )
+        .unwrap_or_default();
 
         let power_mode = parse_pmset_power_mode(&pmset);
         let ac_sleep_minutes = parse_pmset_numeric(&pmset, "displaysleep").unwrap_or(10);
@@ -51,10 +56,9 @@ impl SystemAdapter for MacOsAdapter {
         } else {
             "disabled".to_string()
         };
-        let foreground_priority = if power_mode == "high_performance" {
-            "foreground".to_string()
-        } else {
-            "balanced".to_string()
+        let foreground_priority = match resize_time.trim().parse::<f64>() {
+            Ok(val) if val <= 0.01 => "foreground".to_string(),
+            _ => "balanced".to_string(),
         };
 
         Ok(SystemSettingsState {
@@ -273,19 +277,19 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             }
         }
         SettingKey::ForegroundPriority => {
-            let val = if change.target_value == "foreground" {
-                1
+            let cmd = if change.target_value == "foreground" {
+                "defaults write NSGlobalDomain NSWindowResizeTime -float 0.001".to_string()
             } else {
-                0
+                "defaults delete NSGlobalDomain NSWindowResizeTime 2>/dev/null || defaults write NSGlobalDomain NSWindowResizeTime -float 0.2".to_string()
             };
             PlannedCommand {
                 key: change.key,
                 description: format!(
-                    "Prioridad de energía para sesiones activas -> {}",
+                    "Respuesta de ventanas / prioridad primer plano -> {}",
                     change.target_value
                 ),
-                command_preview: format!("pmset -c womp {}", val),
-                requires_elevation: true,
+                command_preview: cmd,
+                requires_elevation: false,
             }
         }
     }
