@@ -3,7 +3,7 @@
 //! Stores the selected performance profile and optional fine-grained GitHub PAT
 //! used to query and download updates from the private repository.
 
-use crate::profiles::ProfileKind;
+use crate::profiles::{CustomProfileSettings, ProfileKind};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -16,6 +16,9 @@ pub struct AppConfig {
     /// Optional GitHub Fine-Grained PAT (read-only `Contents`) for private Releases.
     pub github_token: Option<String>,
     pub auto_check_updates: bool,
+    /// Editable custom profile settings (persisted and exportable as JSON).
+    #[serde(default)]
+    pub custom_profile: CustomProfileSettings,
 }
 
 impl Default for AppConfig {
@@ -24,6 +27,7 @@ impl Default for AppConfig {
             active_profile: ProfileKind::HeavyOffice,
             github_token: None,
             auto_check_updates: true,
+            custom_profile: CustomProfileSettings::default(),
         }
     }
 }

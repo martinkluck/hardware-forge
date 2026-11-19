@@ -18,15 +18,106 @@ pub enum ProfileKind {
     Developer,
     /// Gaming — lowest latency, zero power-saving throttling, optimized network & foreground priority.
     Gamer,
+    /// User-defined editable profile that can be exported/imported as JSON.
+    Custom,
+}
+
+/// Editable target values backing [`ProfileKind::Custom`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProfileSettings {
+    pub power_mode: String,
+    pub ac_sleep_minutes: u32,
+    pub dns_servers: String,
+    pub network_power_saving: String,
+    pub network_low_latency: String,
+    pub game_mode: String,
+    pub foreground_priority: String,
+}
+
+impl Default for CustomProfileSettings {
+    fn default() -> Self {
+        Self {
+            power_mode: "high_performance".into(),
+            ac_sleep_minutes: 30,
+            dns_servers: "1.1.1.1, 1.0.0.1".into(),
+            network_power_saving: "disabled".into(),
+            network_low_latency: "optimized".into(),
+            game_mode: "disabled".into(),
+            foreground_priority: "balanced".into(),
+        }
+    }
+}
+
+impl CustomProfileSettings {
+    /// Cycles a setting through sensible presets when clicked in the Custom editor.
+    pub fn cycle_setting(&mut self, key: SettingKey) {
+        match key {
+            SettingKey::PowerMode => {
+                self.power_mode = match self.power_mode.as_str() {
+                    "low_power" => "balanced",
+                    "balanced" => "high_performance",
+                    _ => "low_power",
+                }
+                .into();
+            }
+            SettingKey::AcSleepMinutes => {
+                self.ac_sleep_minutes = match self.ac_sleep_minutes {
+                    0 => 15,
+                    15 => 30,
+                    30 => 60,
+                    _ => 0,
+                };
+            }
+            SettingKey::DnsServers => {
+                self.dns_servers = match self.dns_servers.as_str() {
+                    "system" => "1.1.1.1, 1.0.0.1",
+                    "1.1.1.1, 1.0.0.1" => "8.8.8.8, 8.8.4.4",
+                    "8.8.8.8, 8.8.4.4" => "9.9.9.9, 149.112.112.112",
+                    "9.9.9.9, 149.112.112.112" => "94.140.14.14, 94.140.15.15",
+                    _ => "system",
+                }
+                .into();
+            }
+            SettingKey::NetworkPowerSaving => {
+                self.network_power_saving = if self.network_power_saving == "disabled" {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                };
+            }
+            SettingKey::NetworkLowLatency => {
+                self.network_low_latency = if self.network_low_latency == "optimized" {
+                    "default".into()
+                } else {
+                    "optimized".into()
+                };
+            }
+            SettingKey::GameMode => {
+                self.game_mode = if self.game_mode == "enabled" {
+                    "disabled".into()
+                } else {
+                    "enabled".into()
+                };
+            }
+            SettingKey::ForegroundPriority => {
+                self.foreground_priority = if self.foreground_priority == "foreground" {
+                    "balanced".into()
+                } else {
+                    "foreground".into()
+                };
+            }
+        }
+    }
 }
 
 impl ProfileKind {
-    /// All available profiles in 2x2 display order.
-    pub const ALL: [ProfileKind; 4] = [
+    /// Built-in preset profiles in 2x2 display order.
+    pub const ALL: [ProfileKind; 5] = [
         Self::LightOffice,
         Self::HeavyOffice,
         Self::Developer,
         Self::Gamer,
+        Self::Custom,
     ];
 
     /// Display name in Spanish.
@@ -36,6 +127,7 @@ impl ProfileKind {
             Self::HeavyOffice => "Oficina Pesado",
             Self::Developer => "Desarrollador",
             Self::Gamer => "Gamer",
+            Self::Custom => "Personalizado",
         }
     }
 
@@ -54,6 +146,9 @@ impl ProfileKind {
             Self::Gamer => {
                 "Máximo rendimiento, baja latencia de red (DNS + TCP) y prioridad total a la ventana activa."
             }
+            Self::Custom => {
+                "Configuración editable a medida, exportable e importable en JSON entre equipos."
+            }
         }
     }
 
@@ -64,6 +159,7 @@ impl ProfileKind {
             Self::HeavyOffice => "oficina-pesado",
             Self::Developer => "desarrollador",
             Self::Gamer => "gamer",
+            Self::Custom => "personalizado",
         }
     }
 }
@@ -111,12 +207,88 @@ impl Recommendation {
     }
 }
 
-/// Evaluates all managed OS settings for `profile` against `current` host state.
+/// Evaluates all managed OS settings for `profile` against `current` host state
+/// using default values if `profile == ProfileKind::Custom`.
 pub fn evaluate_profile(
     profile: ProfileKind,
     current: &SystemSettingsState,
 ) -> Vec<Recommendation> {
+    evaluate_profile_with_custom(profile, &CustomProfileSettings::default(), current)
+}
+
+/// Evaluates all managed OS settings for `profile` (including custom overrides).
+pub fn evaluate_profile_with_custom(
+    profile: ProfileKind,
+    custom: &CustomProfileSettings,
+    current: &SystemSettingsState,
+) -> Vec<Recommendation> {
+    if profile == ProfileKind::Custom {
+        let sleep_str = custom.ac_sleep_minutes.to_string();
+        let custom_specs: Vec<(SettingKey, &str, ImpactLevel, &str)> = vec![
+            (
+                SettingKey::PowerMode,
+                &custom.power_mode,
+                ImpactLevel::High,
+                "Valor personalizado de plan de energía (clic en el botón Editar para ciclar).",
+            ),
+            (
+                SettingKey::AcSleepMinutes,
+                &sleep_str,
+                ImpactLevel::Low,
+                "Minutos antes de suspender conectado a corriente (0 = nunca).",
+            ),
+            (
+                SettingKey::DnsServers,
+                &custom.dns_servers,
+                ImpactLevel::Medium,
+                "Servidores DNS personalizados (o elegidos desde el Benchmark de DNS).",
+            ),
+            (
+                SettingKey::NetworkPowerSaving,
+                &custom.network_power_saving,
+                ImpactLevel::Medium,
+                "Política personalizada de ahorro energético en placa de red.",
+            ),
+            (
+                SettingKey::NetworkLowLatency,
+                &custom.network_low_latency,
+                ImpactLevel::Medium,
+                "Ajuste personalizado de baja latencia TCP / interrupciones.",
+            ),
+            (
+                SettingKey::GameMode,
+                &custom.game_mode,
+                ImpactLevel::Medium,
+                "Control personalizado de Game Mode / App Nap.",
+            ),
+            (
+                SettingKey::ForegroundPriority,
+                &custom.foreground_priority,
+                ImpactLevel::High,
+                "Prioridad personalizada de aplicaciones en primer plano.",
+            ),
+        ];
+        return custom_specs
+            .into_iter()
+            .map(|(key, target, impact, rationale)| {
+                let current_value = current.value_of(key);
+                let already_optimal = normalize(&current_value) == normalize(target);
+                Recommendation {
+                    key,
+                    category: key.category().to_string(),
+                    title: key.title().to_string(),
+                    current_value,
+                    recommended_value: target.to_string(),
+                    impact,
+                    rationale: rationale.to_string(),
+                    already_optimal,
+                }
+            })
+            .collect();
+    }
+
     let specs: Vec<(SettingKey, &str, ImpactLevel, &str)> = match profile {
+        ProfileKind::Custom => unreachable!(),
         ProfileKind::LightOffice => vec![
             (
                 SettingKey::PowerMode,

@@ -335,6 +335,55 @@ fn bytes_to_gb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// Returns `true` if a process name belongs to a critical OS daemon/service
+/// that HardwareForge must never terminate.
+pub fn is_protected_process(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const PROTECTED: &[&str] = &[
+        "kernel_task",
+        "launchd",
+        "windowserver",
+        "loginwindow",
+        "finder",
+        "dock",
+        "systemuiserver",
+        "coreaudiod",
+        "mds",
+        "mds_stores",
+        "system",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "hardware-forge",
+        "hardware-forge.exe",
+    ];
+    PROTECTED.iter().any(|&p| lower == p)
+}
+
+/// Safely terminates a non-protected user process by PID.
+pub fn terminate_process(pid: u32, name: &str) -> anyhow::Result<()> {
+    if is_protected_process(name) {
+        anyhow::bail!("'{name}' es un proceso crítico del sistema y está protegido.");
+    }
+    let mut sys = System::new()?;
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let spid = sysinfo::Pid::from_u32(pid);
+    let Some(proc_ref) = sys.process(spid) else {
+        anyhow::bail!("El proceso PID {pid} ya no está activo.");
+    };
+    if !proc_ref.kill() {
+        anyhow::bail!("El sistema denegó cerrar '{name}' (PID {pid}).");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
