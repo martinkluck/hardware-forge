@@ -1,16 +1,20 @@
 //! Active hardware diagnostic and stress-testing suite.
 //!
-//! Each test verifies real hardware health and throughput rather than just reading
-//! static specs:
-//! - **CPU**: multi-core deterministic compute + throttling consistency check.
+//! Each test verifies real hardware health and throughput while reporting live
+//! progress (`0..=100%` + current stage) and honoring cancellation immediately:
+//! - **CPU**: multi-core deterministic compute + throttling consistency check
+//!   (reserves 1 thread on >=4-core hosts so the OS compositor never stalls).
 //! - **RAM**: bit-pattern integrity verification + memory bandwidth (GB/s).
-//! - **Disk**: sequential write/read (MB/s) + 4 KB random IOPS with guaranteed cleanup.
+//! - **Disk**: sequential write/read (MB/s) + 4 KB random IOPS with guaranteed RAII cleanup.
 //! - **Network**: multi-endpoint TCP latency, p95 jitter, packet loss, and DNS timing.
-//! - **GPU / Compositor**: synthetic frame-pacing & high-frequency timing stability check.
+//! - **Frame Pacing**: high-frequency timer & 60 Hz frame-budget stability check.
 
-use crate::hardware::HealthStatus;
+use crate::hardware::{HardwareSnapshot, HealthStatus};
+use anyhow::{Context, Result};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -66,6 +70,14 @@ impl TestKind {
     }
 }
 
+/// Live progress snapshot emitted while a diagnostic test is running.
+#[derive(Debug, Clone)]
+pub struct TestProgress {
+    pub kind: TestKind,
+    pub percent: u8,
+    pub stage: String,
+}
+
 /// Completed result of a hardware diagnostic test.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestResult {
@@ -73,31 +85,70 @@ pub struct TestResult {
     pub status: HealthStatus,
     pub primary_metric: String,
     pub details: String,
+    pub what_was_tested: Vec<String>,
+    pub why_verdict: String,
+    pub suggested_action: String,
     pub duration_ms: u128,
 }
 
-/// Executes a single diagnostic test synchronously (call from a background thread).
-pub fn run_test(kind: TestKind, cancel: &Arc<AtomicBool>) -> TestResult {
+/// Executes a single diagnostic test synchronously (call from a background thread),
+/// invoking `on_progress(percent, stage)` periodically so the UI stays live.
+pub fn run_test<F>(kind: TestKind, cancel: &Arc<AtomicBool>, on_progress: F) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     match kind {
-        TestKind::CpuStress => run_cpu_stress(Duration::from_secs(4), cancel),
-        TestKind::RamIntegrity => run_ram_integrity(128, cancel),
-        TestKind::DiskIo => run_disk_io(64, cancel),
-        TestKind::NetworkLatency => run_network_latency(cancel),
-        TestKind::FramePacing => run_frame_pacing(cancel),
+        TestKind::CpuStress => run_cpu_stress(Duration::from_secs(4), cancel, &on_progress),
+        TestKind::RamIntegrity => run_ram_integrity(128, cancel, &on_progress),
+        TestKind::DiskIo => run_disk_io(64, cancel, &on_progress),
+        TestKind::NetworkLatency => run_network_latency(cancel, &on_progress),
+        TestKind::FramePacing => run_frame_pacing(cancel, &on_progress),
     }
 }
 
 /// Runs a multi-core deterministic integer/mixing workload split into two halves
 /// to detect both computation errors and thermal throttling degradation.
-pub fn run_cpu_stress(duration: Duration, cancel: &Arc<AtomicBool>) -> TestResult {
+pub fn run_cpu_stress<F>(
+    duration: Duration,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &F,
+) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let start = Instant::now();
-    let threads = thread::available_parallelism()
+    let total_logical = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    // Reserve 1 logical thread on >=4-core CPUs so Windows/macOS UI stays responsive at 60fps.
+    let worker_threads = if total_logical >= 4 {
+        total_logical - 1
+    } else {
+        total_logical
+    };
     let half = duration / 2;
 
-    let (ops_first, ok_first) = run_cpu_phase(threads, half, cancel);
-    let (ops_second, ok_second) = run_cpu_phase(threads, half, cancel);
+    on_progress(
+        10,
+        &format!("Fase 1/2 · Estrés base ({worker_threads} hilos)"),
+    );
+    let (ops_first, ok_first) = run_cpu_phase(worker_threads, half, cancel);
+
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(TestKind::CpuStress, start);
+    }
+
+    on_progress(
+        55,
+        &format!("Fase 2/2 · Carga sostenida y detección de throttling ({worker_threads} hilos)"),
+    );
+    let (ops_second, ok_second) = run_cpu_phase(worker_threads, half, cancel);
+
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(TestKind::CpuStress, start);
+    }
+
+    on_progress(100, "Finalizado");
 
     let total_ops = ops_first + ops_second;
     let elapsed_s = start.elapsed().as_secs_f64().max(0.001);
@@ -108,26 +159,42 @@ pub fn run_cpu_stress(duration: Duration, cancel: &Arc<AtomicBool>) -> TestResul
         0.0
     };
 
-    let (status, details) = if !ok_first || !ok_second {
+    let (status, details, why_verdict, suggested_action) = if !ok_first || !ok_second {
         (
             HealthStatus::Fail,
             "Inconsistencia aritmética detectada durante el cómputo multi-hilo.".to_string(),
+            "Al menos un hilo devolvió un estado inválido durante el cálculo determinístico."
+                .to_string(),
+            "Revisá estabilidad de overclock/undervolt, temperaturas de CPU y corré el test nuevamente."
+                .to_string(),
         )
     } else if drift_pct > 18.0 {
         (
             HealthStatus::Warn,
             format!(
-                "{threads} hilos · Caída de rendimiento de {:.1}% en segunda mitad (posible thermal throttling).",
+                "{worker_threads} hilos · Caída de rendimiento de {:.1}% en segunda mitad (posible thermal throttling).",
                 drift_pct
             ),
+            format!(
+                "La fase 2 rindió {:.1}% menos que la fase 1 (umbral de alerta: >18%). Esto suele indicar reducción de frecuencia por temperatura o límite de energía.",
+                drift_pct
+            ),
+            "Verificá ventilación, polvo en disipadores o si estás trabajando con batería en modo ahorro."
+                .to_string(),
         )
     } else {
         (
             HealthStatus::Pass,
             format!(
-                "{threads} hilos estables · Variación entre fases {:.1}% · Sin errores de cálculo.",
+                "{worker_threads} hilos estables · Variación entre fases {:.1}% · Sin errores de cálculo.",
                 drift_pct.abs()
             ),
+            format!(
+                "Variación de {:.1}% entre fase 1 y fase 2 (umbral permitido: <=18%) con 0 errores aritméticos.",
+                drift_pct.abs()
+            ),
+            "Sin acciones necesarias: el procesador sostiene la carga de forma estable."
+                .to_string(),
         )
     };
 
@@ -136,6 +203,18 @@ pub fn run_cpu_stress(duration: Duration, cancel: &Arc<AtomicBool>) -> TestResul
         status,
         primary_metric: format!("{mops_per_sec:.1} Mops/s"),
         details,
+        what_was_tested: vec![
+            format!(
+                "Carga multi-hilo simultánea en {worker_threads} de {total_logical} hilos lógicos."
+            ),
+            format!(
+                "Fase 1 ({} ops) vs Fase 2 ({} ops) para detectar thermal throttling.",
+                ops_first, ops_second
+            ),
+            "Verificación de consistencia aritmética en cada lote de 4096 iteraciones.".into(),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -152,8 +231,8 @@ fn run_cpu_phase(
             let deadline = Instant::now() + phase_duration;
             let mut ops: u64 = 0;
             let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (idx as u64 + 1);
-            // Expected reference checksum for a known 1024-iteration block.
             let mut consistent = true;
+            let mut batches = 0u32;
 
             while Instant::now() < deadline && !cancel_flag.load(Ordering::Relaxed) {
                 let before = state;
@@ -167,6 +246,10 @@ fn run_cpu_phase(
                     consistent = false;
                 }
                 ops += 4096;
+                batches = batches.wrapping_add(1);
+                if batches.is_multiple_of(64) {
+                    thread::yield_now();
+                }
             }
             (ops, consistent)
         }));
@@ -185,23 +268,38 @@ fn run_cpu_phase(
 
 /// Allocates `size_mb` of memory, verifies alternating bit patterns (`0xAA55...`
 /// and `0x55AA...`), and measures sustained write + read bandwidth in GB/s.
-pub fn run_ram_integrity(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
+pub fn run_ram_integrity<F>(size_mb: usize, cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let start = Instant::now();
+    on_progress(10, &format!("Reservando bloque de {size_mb} MB..."));
     let word_count = (size_mb * 1024 * 1024) / std::mem::size_of::<u64>();
     let mut buffer = vec![0u64; word_count];
 
-    let patterns = [0xAAAA_5555_AAAA_5555u64, 0x5555_AAAA_5555_AAAAu64];
+    let patterns = [
+        (0xAAAA_5555_AAAA_5555u64, "0xAA55", 25u8, 50u8),
+        (0x5555_AAAA_5555_AAAAu64, "0x55AA", 70u8, 95u8),
+    ];
     let mut errors = 0usize;
     let mut bytes_processed = 0usize;
 
     let bw_start = Instant::now();
-    for pattern in patterns {
+    for (pattern, label, pct_write, pct_read) in patterns {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return cancelled_result(TestKind::RamIntegrity, start);
         }
+        on_progress(
+            pct_write,
+            &format!("Escribiendo patrón {label} ({size_mb} MB)..."),
+        );
         buffer.fill(pattern);
         bytes_processed += size_mb * 1024 * 1024;
 
+        if cancel.load(Ordering::Relaxed) {
+            return cancelled_result(TestKind::RamIntegrity, start);
+        }
+        on_progress(pct_read, &format!("Verificando lectura {label}..."));
         for &slot in &buffer {
             if slot != pattern {
                 errors += 1;
@@ -210,23 +308,42 @@ pub fn run_ram_integrity(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult
         bytes_processed += size_mb * 1024 * 1024;
     }
 
+    on_progress(100, "Finalizado");
+
     let elapsed_s = bw_start.elapsed().as_secs_f64().max(0.001);
     let gb_per_sec = (bytes_processed as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed_s;
+    let warn_threshold = if cfg!(debug_assertions) { 1.5 } else { 4.0 };
 
-    let (status, details) = if errors > 0 {
+    let (status, details, why_verdict, suggested_action) = if errors > 0 {
         (
             HealthStatus::Fail,
             format!("Se detectaron {errors} errores de bit en bloque de {size_mb} MB."),
+            format!(
+                "Al releer los patrones 0xAA55 / 0x55AA se encontraron {errors} palabras corruptas (esperado: 0)."
+            ),
+            "Posible módulo de RAM inestable. Revisá XMP/EXPO o corré una verificación extendida de memoria."
+                .to_string(),
         )
-    } else if gb_per_sec < 4.0 {
+    } else if gb_per_sec < warn_threshold {
         (
             HealthStatus::Warn,
             format!("0 errores en {size_mb} MB, pero ancho de banda bajo ({gb_per_sec:.2} GB/s)."),
+            format!(
+                "La integridad dio 0 errores, pero el throughput ({gb_per_sec:.2} GB/s) quedó debajo del umbral ({warn_threshold:.1} GB/s). Suele pasar por presión de RAM/swap alto."
+            ),
+            "Cerrá aplicaciones pesadas en memoria/swap y volvé a ejecutar la prueba (en build release el throughput es mayor)."
+                .to_string(),
         )
     } else {
         (
             HealthStatus::Pass,
             format!("0 errores de bit en {size_mb} MB (patrones alternos verificados)."),
+            format!(
+                "Integridad limpia (0 errores en {} MB procesados) con ancho de banda {gb_per_sec:.2} GB/s (umbral >= {warn_threshold:.1} GB/s).",
+                bytes_processed / (1024 * 1024)
+            ),
+            "Sin acciones necesarias: la memoria pasó las pruebas de integridad y velocidad."
+                .to_string(),
         )
     };
 
@@ -235,6 +352,17 @@ pub fn run_ram_integrity(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult
         status,
         primary_metric: format!("{gb_per_sec:.1} GB/s"),
         details,
+        what_was_tested: vec![
+            format!("Reserva contigua de {size_mb} MB en RAM."),
+            "Escritura y verificación de lectura con patrón 0xAAAA5555AAAA5555.".into(),
+            "Escritura y verificación de lectura con patrón inverso 0x5555AAAA5555AAAA.".into(),
+            format!(
+                "Medición de ancho de banda total sobre {} MB procesados.",
+                bytes_processed / (1024 * 1024)
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -250,7 +378,10 @@ impl Drop for TempFileGuard {
 
 /// Measures sequential write/read throughput and 4 KB random read IOPS on a
 /// temporary file that is guaranteed to be removed when the test completes.
-pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
+pub fn run_disk_io<F>(size_mb: usize, cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let start = Instant::now();
     let path = std::env::temp_dir().join(format!(
         "hardware-forge-disk-bench-{}.tmp",
@@ -258,6 +389,7 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
     ));
     let _guard = TempFileGuard(path.clone());
 
+    on_progress(15, &format!("Escritura secuencial ({size_mb} MB)..."));
     let block = vec![0x5Au8; 1024 * 1024]; // 1 MB chunk
     let write_start = Instant::now();
     let write_result = (|| -> std::io::Result<()> {
@@ -267,15 +399,23 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
             .write(true)
             .read(true)
             .open(&path)?;
-        for _ in 0..size_mb {
+        for idx in 0..size_mb {
             if cancel.load(Ordering::Relaxed) {
-                break;
+                return Ok(());
             }
             file.write_all(&block)?;
+            if idx % 16 == 0 {
+                let pct = 15 + ((idx * 30) / size_mb.max(1)) as u8;
+                on_progress(pct, &format!("Escribiendo {idx}/{size_mb} MB..."));
+            }
         }
         file.sync_all()?;
         Ok(())
     })();
+
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(TestKind::DiskIo, start);
+    }
 
     if let Err(err) = write_result {
         return TestResult {
@@ -283,18 +423,28 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
             status: HealthStatus::Fail,
             primary_metric: "Error I/O".into(),
             details: format!("No se pudo escribir archivo de prueba: {err}"),
+            what_was_tested: vec![format!(
+                "Intento de escritura secuencial de {size_mb} MB en directorio temporal."
+            )],
+            why_verdict: format!("El sistema devolvió error de escritura: {err}"),
+            suggested_action:
+                "Verificá espacio libre en disco, permisos de escritura y estado SMART.".into(),
             duration_ms: start.elapsed().as_millis(),
         };
     }
     let write_mb_s = size_mb as f64 / write_start.elapsed().as_secs_f64().max(0.001);
 
     // Sequential read
+    on_progress(55, "Lectura secuencial...");
     let read_start = Instant::now();
     let mut read_buf = vec![0u8; 1024 * 1024];
     let read_result = (|| -> std::io::Result<usize> {
         let mut file = OpenOptions::new().read(true).open(&path)?;
         let mut total_read = 0usize;
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let n = file.read(&mut read_buf)?;
             if n == 0 {
                 break;
@@ -303,6 +453,10 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
         }
         Ok(total_read)
     })();
+
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(TestKind::DiskIo, start);
+    }
 
     let read_mb_s = match read_result {
         Ok(bytes) => {
@@ -314,12 +468,16 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
                 status: HealthStatus::Fail,
                 primary_metric: "Error lectura".into(),
                 details: format!("Fallo leyendo archivo de prueba: {err}"),
+                what_was_tested: vec![format!("Lectura secuencial de {size_mb} MB desde disco.")],
+                why_verdict: format!("Error de lectura en disco: {err}"),
+                suggested_action: "Hacé backup inmediato y revisá salud SMART del volumen.".into(),
                 duration_ms: start.elapsed().as_millis(),
             };
         }
     };
 
     // 4 KB random reads (512 samples)
+    on_progress(80, "Lectura aleatoria 4K (IOPS)...");
     let rand_start = Instant::now();
     let samples = 512u64;
     let mut small_buf = [0u8; 4096];
@@ -327,6 +485,9 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
     if let Ok(mut file) = OpenOptions::new().read(true).open(&path) {
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         for _ in 0..samples {
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled_result(TestKind::DiskIo, start);
+            }
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let offset = if max_offset > 0 {
                 (seed % (max_offset / 4096).max(1)) * 4096
@@ -338,11 +499,26 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
         }
     }
     let iops = samples as f64 / rand_start.elapsed().as_secs_f64().max(0.001);
+    on_progress(100, "Finalizado");
 
-    let status = if write_mb_s < 80.0 || read_mb_s < 100.0 {
-        HealthStatus::Warn
+    let (status, why_verdict, suggested_action) = if write_mb_s < 80.0 || read_mb_s < 100.0 {
+        (
+            HealthStatus::Warn,
+            format!(
+                "Velocidad medida W {write_mb_s:.0} MB/s / R {read_mb_s:.0} MB/s por debajo del umbral SSD esperado (>=80 MB/s escritura, >=100 MB/s lectura)."
+            ),
+            "Verificá si el disco está casi lleno (>85%), si es un HDD mecánico o si hay procesos haciendo backup/indexación."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Escritura ({write_mb_s:.0} MB/s), lectura ({read_mb_s:.0} MB/s) y 4K ({iops:.0} IOPS) dentro de rangos óptimos."
+            ),
+            "Sin acciones necesarias: el almacenamiento responde con buena velocidad y sin errores I/O."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -350,19 +526,32 @@ pub fn run_disk_io(size_mb: usize, cancel: &Arc<AtomicBool>) -> TestResult {
         status,
         primary_metric: format!("W {write_mb_s:.0} / R {read_mb_s:.0} MB/s"),
         details: format!("Lectura aleatoria 4K: {iops:.0} IOPS · Archivo temporal limpiado."),
+        what_was_tested: vec![
+            format!("Escritura secuencial de {size_mb} MB (bloques de 1 MB) + sync_all() a disco."),
+            format!("Lectura secuencial completa de {size_mb} MB."),
+            format!(
+                "512 lecturas aleatorias de 4 KB ({iops:.0} IOPS) + borrado automático del archivo temporal."
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
 
 /// Measures TCP handshake latency, jitter, packet loss, and DNS resolution speed.
-pub fn run_network_latency(cancel: &Arc<AtomicBool>) -> TestResult {
+pub fn run_network_latency<F>(cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let start = Instant::now();
-    let targets: [SocketAddr; 3] = [
-        "1.1.1.1:443".parse().expect("valid ip"),
-        "8.8.8.8:443".parse().expect("valid ip"),
-        "9.9.9.9:443".parse().expect("valid ip"),
+    let targets: [(&str, SocketAddr); 3] = [
+        ("1.1.1.1:443", "1.1.1.1:443".parse().expect("valid ip")),
+        ("8.8.8.8:443", "8.8.8.8:443".parse().expect("valid ip")),
+        ("9.9.9.9:443", "9.9.9.9:443".parse().expect("valid ip")),
     ];
 
+    on_progress(10, "Midiendo resolución DNS (cloudflare.com)...");
     let dns_start = Instant::now();
     let dns_ok = ("cloudflare.com", 443)
         .to_socket_addrs()
@@ -373,19 +562,26 @@ pub fn run_network_latency(cancel: &Arc<AtomicBool>) -> TestResult {
     let mut samples_ms = Vec::new();
     let mut failed = 0usize;
     let total_probes = targets.len() * 2;
+    let mut done = 0usize;
 
     for _round in 0..2 {
-        for addr in &targets {
+        for (label, addr) in &targets {
             if cancel.load(Ordering::Relaxed) {
-                break;
+                return cancelled_result(TestKind::NetworkLatency, start);
             }
+            done += 1;
+            let pct = 15 + ((done * 80) / total_probes) as u8;
+            on_progress(pct, &format!("Probe TCP {done}/{total_probes} -> {label}"));
+
             let probe_start = Instant::now();
-            match TcpStream::connect_timeout(addr, Duration::from_secs(2)) {
+            match TcpStream::connect_timeout(addr, Duration::from_millis(1500)) {
                 Ok(_) => samples_ms.push(probe_start.elapsed().as_secs_f64() * 1000.0),
                 Err(_) => failed += 1,
             }
         }
     }
+
+    on_progress(100, "Finalizado");
 
     if samples_ms.is_empty() {
         return TestResult {
@@ -393,6 +589,13 @@ pub fn run_network_latency(cancel: &Arc<AtomicBool>) -> TestResult {
             status: HealthStatus::Fail,
             primary_metric: "Sin conexión".into(),
             details: "Ningún probe TCP respondió (verificá tu conexión o firewall).".into(),
+            what_was_tested: vec![
+                "Resolución DNS de cloudflare.com.".into(),
+                "6 conexiones TCP (timeout 1.5s) a 1.1.1.1:443, 8.8.8.8:443 y 9.9.9.9:443.".into(),
+            ],
+            why_verdict: "0 de 6 probes TCP respondieron (100% de pérdida).".into(),
+            suggested_action: "Verificá tu conexión Wi-Fi/Ethernet, VPN o firewall corporativo."
+                .into(),
             duration_ms: start.elapsed().as_millis(),
         };
     }
@@ -401,12 +604,34 @@ pub fn run_network_latency(cancel: &Arc<AtomicBool>) -> TestResult {
     let jitter_ms = compute_jitter(&samples_ms);
     let loss_pct = (failed as f64 / total_probes as f64) * 100.0;
 
-    let status = if loss_pct > 20.0 || avg_ms > 150.0 {
-        HealthStatus::Fail
+    let (status, why_verdict, suggested_action) = if loss_pct > 20.0 || avg_ms > 150.0 {
+        (
+            HealthStatus::Fail,
+            format!(
+                "Latencia media {avg_ms:.1} ms o pérdida {loss_pct:.0}% superan los límites críticos (>150 ms o >20% pérdida)."
+            ),
+            "Revisá señal Wi-Fi, cable Ethernet o probá aplicar DNS 1.1.1.1 / 8.8.8.8 desde Perfiles."
+                .to_string(),
+        )
     } else if avg_ms > 65.0 || jitter_ms > 20.0 || !dns_ok {
-        HealthStatus::Warn
+        (
+            HealthStatus::Warn,
+            format!(
+                "Latencia {avg_ms:.1} ms, jitter {jitter_ms:.1} ms o DNS {} muestran variabilidad moderada (umbrales: <=65 ms, jitter <=20 ms).",
+                if dns_ok { format!("{dns_ms:.1} ms") } else { "fallido".into() }
+            ),
+            "Si jugás o trabajás con SSH/videollamadas, aplicá las optimizaciones de Red del perfil Desarrollador o Gamer."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Latencia media {avg_ms:.1} ms (<=65 ms), jitter {jitter_ms:.1} ms (<=20 ms), DNS {dns_ms:.1} ms y {loss_pct:.0}% pérdida."
+            ),
+            "Sin acciones necesarias: tu conexión responde con baja latencia y estabilidad."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -414,19 +639,42 @@ pub fn run_network_latency(cancel: &Arc<AtomicBool>) -> TestResult {
         status,
         primary_metric: format!("{avg_ms:.1} ms"),
         details: format!("Jitter {jitter_ms:.1} ms · DNS {dns_ms:.1} ms · Pérdida {loss_pct:.0}%."),
+        what_was_tested: vec![
+            format!("Resolución DNS de cloudflare.com ({dns_ms:.1} ms)."),
+            format!(
+                "{} de {total_probes} probes TCP exitosos contra 1.1.1.1, 8.8.8.8 y 9.9.9.9 (:443).",
+                samples_ms.len()
+            ),
+            format!(
+                "Cálculo de jitter consecutivo ({jitter_ms:.1} ms) y pérdida ({loss_pct:.0}%)."
+            ),
+        ],
+        why_verdict,
+        suggested_action,
         duration_ms: start.elapsed().as_millis(),
     }
 }
 
 /// Evaluates system timer resolution and 60 Hz frame pacing consistency.
-pub fn run_frame_pacing(cancel: &Arc<AtomicBool>) -> TestResult {
+pub fn run_frame_pacing<F>(cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let start = Instant::now();
     let target = Duration::from_micros(16_667); // 60 FPS frame budget
-    let mut deltas_ms = Vec::with_capacity(45);
+    let total_frames = 45usize;
+    let mut deltas_ms = Vec::with_capacity(total_frames);
 
-    for _ in 0..45 {
+    for idx in 0..total_frames {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return cancelled_result(TestKind::FramePacing, start);
+        }
+        if idx % 5 == 0 {
+            let pct = ((idx * 95) / total_frames) as u8;
+            on_progress(
+                pct,
+                &format!("Midiendo frame pacing ({idx}/{total_frames})..."),
+            );
         }
         let frame_start = Instant::now();
         thread::sleep(Duration::from_millis(14));
@@ -436,6 +684,8 @@ pub fn run_frame_pacing(cancel: &Arc<AtomicBool>) -> TestResult {
         deltas_ms.push(frame_start.elapsed().as_secs_f64() * 1000.0);
     }
 
+    on_progress(100, "Finalizado");
+
     deltas_ms.sort_by(|a, b| a.total_cmp(b));
     let p99 = deltas_ms
         .get((deltas_ms.len() * 99) / 100)
@@ -444,10 +694,24 @@ pub fn run_frame_pacing(cancel: &Arc<AtomicBool>) -> TestResult {
     let avg = deltas_ms.iter().sum::<f64>() / deltas_ms.len().max(1) as f64;
     let fps = 1000.0 / avg.max(0.1);
 
-    let status = if p99 > 24.0 {
-        HealthStatus::Warn
+    let (status, why_verdict, suggested_action) = if p99 > 24.0 {
+        (
+            HealthStatus::Warn,
+            format!(
+                "El percentil p99 de cuadro fue {p99:.1} ms (umbral <=24.0 ms para fluidez estable a 60 Hz)."
+            ),
+            "Cerrá tareas pesadas en segundo plano o activá el plan Alto Rendimiento en Perfiles."
+                .to_string(),
+        )
     } else {
-        HealthStatus::Pass
+        (
+            HealthStatus::Pass,
+            format!(
+                "Promedio {avg:.2} ms ({fps:.1} FPS) con p99 en {p99:.1} ms (umbral <=24.0 ms)."
+            ),
+            "Sin acciones necesarias: el temporizador y el scheduling responden sin micro-cortes."
+                .to_string(),
+        )
     };
 
     TestResult {
@@ -455,6 +719,101 @@ pub fn run_frame_pacing(cancel: &Arc<AtomicBool>) -> TestResult {
         status,
         primary_metric: format!("{fps:.1} FPS (p99 {p99:.1} ms)"),
         details: "Estabilidad del temporizador y presupuesto de cuadro de 16.67 ms.".into(),
+        what_was_tested: vec![
+            format!("{total_frames} intervalos consecutivos con presupuesto de 16.67 ms (60 Hz)."),
+            format!("Medición de latencia promedio ({avg:.2} ms) y pico p99 ({p99:.1} ms)."),
+        ],
+        why_verdict,
+        suggested_action,
+        duration_ms: start.elapsed().as_millis(),
+    }
+}
+
+/// Exports a clean Markdown diagnostic report with live specs and test results.
+pub fn export_report_markdown(
+    hw: Option<&HardwareSnapshot>,
+    results: &HashMap<TestKind, TestResult>,
+) -> Result<PathBuf> {
+    let base_dir = dirs::desktop_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let path = base_dir.join(format!("HardwareForge-Reporte-{stamp}.md"));
+
+    let mut md = String::new();
+    md.push_str("# Reporte de Diagnóstico — HardwareForge\n\n");
+    md.push_str(&format!(
+        "- **Fecha**: {}\n",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+
+    if let Some(snap) = hw {
+        md.push_str(&format!("- **Equipo**: {}\n", snap.hostname));
+        md.push_str(&format!(
+            "- **Sistema**: {} {}\n",
+            snap.os_name, snap.os_version
+        ));
+        md.push_str(&format!(
+            "- **CPU**: {} ({} físicos / {} lógicos · {} MHz)\n",
+            snap.cpu_brand, snap.physical_cores, snap.logical_cores, snap.cpu_frequency_mhz
+        ));
+        md.push_str(&format!(
+            "- **RAM**: {:.1} GB totales ({:.1} GB en uso · {})\n",
+            snap.ram_total_gb, snap.ram_used_gb, snap.extras.ram_details
+        ));
+        md.push_str(&format!("- **GPU**: {}\n", snap.extras.gpu_summary));
+        md.push_str(&format!(
+            "- **Almacenamiento**: {}\n",
+            snap.extras.disk_health_summary
+        ));
+        md.push_str(&format!(
+            "- **Energía/Batería**: {}\n",
+            snap.extras.battery_summary
+        ));
+        md.push_str(&format!(
+            "- **Health Score**: {}/100 ({})\n\n",
+            snap.health_score,
+            snap.health_status.label()
+        ));
+    }
+
+    md.push_str("## Resultados de Pruebas Activas\n\n");
+    if results.is_empty() {
+        md.push_str("_Todavía no se ejecutaron pruebas en esta sesión._\n");
+    } else {
+        md.push_str("| Prueba | Estado | Métrica | Detalle | Duración |\n");
+        md.push_str("|---|---|---|---|---|\n");
+        for kind in TestKind::ALL {
+            if let Some(r) = results.get(&kind) {
+                md.push_str(&format!(
+                    "| {} | {} | `{}` | {} | {} ms |\n",
+                    kind.title(),
+                    r.status.label(),
+                    r.primary_metric,
+                    r.details,
+                    r.duration_ms
+                ));
+            }
+        }
+    }
+
+    fs::write(&path, md)
+        .with_context(|| format!("No se pudo guardar el reporte en {}", path.display()))?;
+    Ok(path)
+}
+
+fn cancelled_result(kind: TestKind, start: Instant) -> TestResult {
+    TestResult {
+        kind,
+        status: HealthStatus::Warn,
+        primary_metric: "Cancelado".into(),
+        details: "Prueba cancelada por el usuario.".into(),
+        what_was_tested: vec![
+            "Ejecución interrumpida manualmente antes de completar todas las fases.".into(),
+        ],
+        why_verdict: "Se detuvo a pedido del usuario; el resultado es parcial.".into(),
+        suggested_action:
+            "Ejecutá la prueba nuevamente cuando quieras obtener un veredicto completo.".into(),
         duration_ms: start.elapsed().as_millis(),
     }
 }
@@ -475,7 +834,7 @@ mod tests {
     #[test]
     fn ram_integrity_passes_small_buffer() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_ram_integrity(8, &cancel);
+        let res = run_ram_integrity(8, &cancel, &|_, _| {});
         assert_ne!(res.status, HealthStatus::Fail);
         assert!(res.details.contains("0 errores"));
     }
@@ -483,7 +842,7 @@ mod tests {
     #[test]
     fn disk_io_cleans_up_temp_file() {
         let cancel = Arc::new(AtomicBool::new(false));
-        let res = run_disk_io(4, &cancel);
+        let res = run_disk_io(4, &cancel, &|_, _| {});
         assert_ne!(res.status, HealthStatus::Fail);
         let expected_path = std::env::temp_dir().join(format!(
             "hardware-forge-disk-bench-{}.tmp",

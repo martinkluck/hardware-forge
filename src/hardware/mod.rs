@@ -156,7 +156,10 @@ impl TelemetryCollector {
         let disks: Vec<DiskSnapshot> = self
             .disks
             .iter()
-            .filter(|d| d.total_space() > 1_000_000_000)
+            .filter(|d| {
+                let mp = d.mount_point().to_string_lossy();
+                d.total_space() > 1_000_000_000 && !mp.starts_with("/System/Volumes/")
+            })
             .map(|d| {
                 let total = d.total_space().max(1);
                 let avail = d.available_space();
@@ -175,9 +178,17 @@ impl TelemetryCollector {
             .networks
             .iter()
             .filter(|(name, data)| {
-                let name_str = name.to_string_lossy();
-                !name_str.starts_with("lo")
-                    && (data.total_received() > 0 || data.total_transmitted() > 0)
+                let n = name.to_string_lossy();
+                let is_virtual = n.starts_with("lo")
+                    || n.starts_with("utun")
+                    || n.starts_with("awdl")
+                    || n.starts_with("llw")
+                    || n.starts_with("anpi")
+                    || n.starts_with("bridge")
+                    || n.starts_with("gif")
+                    || n.starts_with("stf")
+                    || n.starts_with("ap");
+                !is_virtual && (data.total_received() > 0 || data.total_transmitted() > 0)
             })
             .take(4)
             .map(|(name, data)| NetworkSnapshot {
