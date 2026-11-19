@@ -2,12 +2,14 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       version:
-        description: "New semantic version (e.g. 0.3.0) — updates Cargo.toml and creates tag v<version>"
+        description: "New semantic version (e.g. 0.4.0) — updates Cargo.toml and creates tag v<version>"
         required: true
         type: string
 
@@ -16,39 +18,70 @@ permissions:
 
 jobs:
   prepare-tag:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
+      should_release: ${{ steps.tag.outputs.should_release }}
       tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Bump Cargo.toml version and push tag
+      - name: Resolve or create version tag automatically
         id: tag
         shell: bash
         run: |
-          VER="${{ inputs.version }}"
-          VER="${VER#v}"
-          sed -i "s/^version = \".*\"/version = \"${VER}\"/" Cargo.toml
+          set -euo pipefail
+
+          # Case 1: manual tag push (v*.*.*)
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Case 2: manual workflow_dispatch bump
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            sed -i "s/^version = \".*\"/version = \"${VER}\"/" Cargo.toml
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml
+            git commit -m "chore(release): v${VER}" || true
+            git tag -f "v${VER}"
+            git push origin main --follow-tags
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Case 3: push/merge to main — auto-tag whenever Cargo.toml has a new version
+          VER=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          TAG="v${VER}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin — skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml
-          git commit -m "chore(release): v${VER}" || true
-          git tag -f "v${VER}"
-          git push origin main --follow-tags
-          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+          echo "Created and pushed new tag ${TAG}."
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
   build-macos:
     needs: [prepare-tag]
-    if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
+    if: needs.prepare-tag.outputs.should_release == 'true'
     name: Build macOS (.dmg arm64 + x86_64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare-tag.outputs.tag || github.ref }}
+          ref: ${{ needs.prepare-tag.outputs.tag }}
 
       - name: Ensure Metal Toolchain on macOS
         run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
@@ -108,10 +141,7 @@ jobs:
           </plist>
           EOF
 
-            # Ad-hoc sign so macOS recognizes the bundle structure cleanly
             codesign --force --deep --sign - "$app"
-
-            # Add Applications symlink so users can drag & drop to install
             ln -s /Applications "${stage}/Applications"
 
             hdiutil create -volname "HardwareForge ${VERSION}" \
@@ -133,13 +163,13 @@ jobs:
 
   build-windows:
     needs: [prepare-tag]
-    if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
+    if: needs.prepare-tag.outputs.should_release == 'true'
     name: Build Windows (x86_64)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare-tag.outputs.tag || github.ref }}
+          ref: ${{ needs.prepare-tag.outputs.tag }}
 
       - name: Install Rust toolchain & Windows target
         uses: dtolnay/rust-toolchain@stable
@@ -171,7 +201,7 @@ jobs:
 
   publish-release:
     needs: [prepare-tag, build-macos, build-windows]
-    if: always() && needs.build-macos.result == 'success' && needs.build-windows.result == 'success'
+    if: needs.prepare-tag.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -190,6 +220,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.prepare-tag.outputs.tag || github.ref_name }}
+          tag_name: ${{ needs.prepare-tag.outputs.tag }}
           generate_release_notes: true
           files: release-assets/*
