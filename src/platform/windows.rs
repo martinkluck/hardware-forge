@@ -45,6 +45,8 @@ struct WinExtrasJson {
     battery: String,
     #[serde(default)]
     ram: String,
+    #[serde(default)]
+    link_speed: String,
 }
 
 /// Native Windows system adapter.
@@ -114,11 +116,14 @@ $gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Se
 $disk = (Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty HealthStatus)
 $batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
 $ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Speed)
+$net = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1)
+$link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
 @{
   gpu = if ($gpu) { "$gpu" } else { '' }
   disk = if ($disk) { "SMART $disk" } else { '' }
   battery = if ($batt) { "$batt%" } else { '' }
   ram = if ($ram) { "$ram MHz" } else { '' }
+  link_speed = "$link"
 } | ConvertTo-Json -Compress
 "#;
 
@@ -131,6 +136,7 @@ $ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Sel
             battery_summary: non_empty_or(parsed.battery, "Desktop / Alimentación AC"),
             disk_health_summary: non_empty_or(parsed.disk, "Salud de disco no reportada"),
             ram_details: non_empty_or(parsed.ram, "DDR RAM"),
+            link_speed_summary: non_empty_or(parsed.link_speed, "Adaptador de red activo"),
         }
     }
 

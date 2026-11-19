@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "New semantic version (e.g. 0.2.0) — updates Cargo.toml and creates tag v<version>"
+        description: "New semantic version (e.g. 0.3.0) — updates Cargo.toml and creates tag v<version>"
         required: true
         type: string
 
@@ -43,7 +43,7 @@ jobs:
   build-macos:
     needs: [prepare-tag]
     if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
-    name: Build macOS (arm64 + x86_64)
+    name: Build macOS (.dmg arm64 + x86_64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,29 +63,34 @@ jobs:
         with:
           key: release-macos-universal
 
-      - name: Build and package macOS arm64 & x86_64
+      - name: Build and package macOS .dmg installers (arm64 & x86_64)
         env:
           HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
+          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
 
-          package_target() {
+          package_macos() {
             local target="$1"
-            local asset="$2"
-            local archive="$3"
+            local updater_bin="$2"
+            local dmg_name="$3"
 
             cargo build --release --target "$target"
-            cp "target/${target}/release/hardware-forge" "dist/${asset}"
-            chmod +x "dist/${asset}"
+            cp "target/${target}/release/hardware-forge" "dist/${updater_bin}"
+            chmod +x "dist/${updater_bin}"
 
-            local app="dist/HardwareForge.app"
-            rm -rf "$app"
+            local stage="dist/dmg-stage-${target}"
+            local app="${stage}/HardwareForge.app"
+            rm -rf "$stage"
             mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+
             cp "target/${target}/release/hardware-forge" "$app/Contents/MacOS/hardware-forge"
+            chmod +x "$app/Contents/MacOS/hardware-forge"
             cp assets/icon.icns "$app/Contents/Resources/AppIcon.icns"
-            cat > "$app/Contents/Info.plist" << 'EOF'
+
+            cat > "$app/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -93,6 +98,8 @@ jobs:
             <key>CFBundleName</key><string>HardwareForge</string>
             <key>CFBundleDisplayName</key><string>HardwareForge</string>
             <key>CFBundleIdentifier</key><string>com.martinkluck.hardware-forge</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
             <key>CFBundleExecutable</key><string>hardware-forge</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
@@ -100,12 +107,23 @@ jobs:
           </dict>
           </plist>
           EOF
-            tar -czf "dist/${archive}" -C dist HardwareForge.app
-            rm -rf "$app"
+
+            # Ad-hoc sign so macOS recognizes the bundle structure cleanly
+            codesign --force --deep --sign - "$app"
+
+            # Add Applications symlink so users can drag & drop to install
+            ln -s /Applications "${stage}/Applications"
+
+            hdiutil create -volname "HardwareForge ${VERSION}" \
+              -srcfolder "$stage" \
+              -ov -format UDZO \
+              "dist/${dmg_name}"
+
+            rm -rf "$stage"
           }
 
-          package_target aarch64-apple-darwin hardware-forge-macos-arm64 hardware-forge-macos-arm64.tar.gz
-          package_target x86_64-apple-darwin hardware-forge-macos-x86_64 hardware-forge-macos-x86_64.tar.gz
+          package_macos aarch64-apple-darwin hardware-forge-macos-arm64 HardwareForge-macos-arm64.dmg
+          package_macos x86_64-apple-darwin hardware-forge-macos-x86_64 HardwareForge-macos-x86_64.dmg
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -143,7 +161,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" "dist/hardware-forge-windows-x86_64.exe"
-          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" -DestinationPath "dist/hardware-forge-windows-x86_64.zip"
+          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" -DestinationPath "dist/HardwareForge-windows-x86_64.zip"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -166,7 +184,7 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          sha256sum hardware-forge-* > SHA256SUMS.txt
+          sha256sum HardwareForge-* hardware-forge-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
