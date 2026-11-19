@@ -373,8 +373,8 @@ pub fn terminate_process(pid: u32, name: &str) -> anyhow::Result<()> {
         anyhow::bail!("'{name}' es un proceso crítico del sistema y está protegido.");
     }
     let mut sys = System::new()?;
-    sys.refresh_processes(ProcessesToUpdate::All, true);
     let spid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[spid]), true);
     let Some(proc_ref) = sys.process(spid) else {
         anyhow::bail!("El proceso PID {pid} ya no está activo.");
     };

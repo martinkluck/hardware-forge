@@ -9,7 +9,10 @@ use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static TONE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Target speaker/headphone channel for stereo audio verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +76,9 @@ pub fn build_stereo_wav(channel: AudioChannel) -> Vec<u8> {
 /// Plays a short stereo verification tone on `channel` asynchronously.
 pub fn play_test_tone(channel: AudioChannel) -> Result<()> {
     let wav = build_stereo_wav(channel);
+    let seq = TONE_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "hardware-forge-tone-{:?}-{}.wav",
+        "hardware-forge-tone-{:?}-{}-{seq}.wav",
         channel,
         std::process::id()
     ));
@@ -127,6 +131,13 @@ impl MousePollingTracker {
         if self.current_hz > self.peak_hz {
             self.peak_hz = self.current_hz;
         }
+    }
+
+    /// Returns live polling rate over the trailing 1-second window (decays to 0 when idle).
+    pub fn live_hz(&self) -> u32 {
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        self.events.iter().filter(|&&t| t >= cutoff).count() as u32
     }
 
     /// Resets peak and live counters.

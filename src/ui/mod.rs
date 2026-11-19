@@ -707,6 +707,7 @@ impl HardwareForgeApp {
     fn cycle_custom_setting(&mut self, key: SettingKey, cx: &mut Context<Self>) {
         self.config.custom_profile.cycle_setting(key);
         let _ = self.config.save();
+        self.selected_keys.insert(key);
         cx.notify();
     }
 
@@ -747,8 +748,7 @@ impl HardwareForgeApp {
         match res {
             Ok(imported) => {
                 self.config.custom_profile = imported;
-                self.config.active_profile = ProfileKind::Custom;
-                let _ = self.config.save();
+                self.select_profile(ProfileKind::Custom, cx);
                 if let Ok(mut guard) = self.bridge.lock() {
                     guard.banner_message =
                         Some((format!("Perfil importado desde {}", path.display()), false));
@@ -823,6 +823,13 @@ impl HardwareForgeApp {
     ) {
         let state = self.bridge.lock().ok().and_then(|g| g.system_state.clone());
         let Some(state) = state else {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.banner_message = Some((
+                    "Esperá un segundo a que termine de leerse el estado del sistema.".into(),
+                    true,
+                ));
+            }
+            cx.notify();
             return;
         };
         let change = crate::platform::SettingChange {
@@ -837,6 +844,9 @@ impl HardwareForgeApp {
         let profile = self.config.active_profile;
 
         if let Ok(mut guard) = bridge.lock() {
+            if guard.applying_changes {
+                return;
+            }
             guard.applying_changes = true;
             guard.banner_message = Some((
                 format!("Aplicando DNS {provider_name} ({servers_csv}) con backup automático..."),
@@ -1086,6 +1096,7 @@ impl HardwareForgeApp {
                     .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
+                        this.confirm_kill_pid = None;
                         if tab == ActiveTab::Profiles || tab == ActiveTab::Snapshots {
                             this.request_system_refresh(cx);
                         } else if tab == ActiveTab::Maintenance {
@@ -2731,7 +2742,8 @@ impl HardwareForgeApp {
                                     .text_color(rgb(theme::ACCENT_CYAN))
                                     .child(format!(
                                         "{} Hz (pico {} Hz)",
-                                        self.mouse_tracker.current_hz, self.mouse_tracker.peak_hz
+                                        self.mouse_tracker.live_hz(),
+                                        self.mouse_tracker.peak_hz
                                     )),
                             )
                             .child(
