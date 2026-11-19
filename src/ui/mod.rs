@@ -29,9 +29,12 @@ use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSett
 use crate::profiles::{self, CustomProfileSettings, ProfileKind, Recommendation};
 use crate::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, UpdateInfo};
 use gpui::{
-    App, Context, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent,
-    MouseMoveEvent, SharedString, Window, div, img, prelude::*, px, rgb,
+    App, Context, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyBinding,
+    KeyDownEvent, Menu, MenuItem, MouseMoveEvent, SharedString, Window, actions, div, img,
+    prelude::*, px, rgb,
 };
+
+actions!(hardware_forge, [Quit]);
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4330,6 +4333,23 @@ impl Render for HardwareForgeApp {
 /// Launches the native GPUI desktop window for HardwareForge.
 pub fn run_gui() {
     gpui::Application::new().run(|cx: &mut App| {
+        cx.activate(true);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+        cx.set_menus(vec![Menu {
+            name: SharedString::from("HardwareForge"),
+            items: vec![MenuItem::action("Salir de HardwareForge", Quit)],
+        }]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = gpui::Bounds::centered(None, gpui::size(px(1220.), px(820.)), cx);
         let _ = cx.open_window(
             gpui::WindowOptions {

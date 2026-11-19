@@ -182,9 +182,15 @@ jobs:
           key: release-x86_64-pc-windows-msvc
 
       - name: Build release binary
+        shell: pwsh
         env:
           HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: |
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            $env:RUSTFLAGS = "-C linker=lld-link"
+            Write-Host "Using fast lld-link linker"
+          }
+          cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package Windows artifacts
         shell: pwsh
