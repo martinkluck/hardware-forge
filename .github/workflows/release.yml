@@ -40,69 +40,52 @@ jobs:
           git push origin main --follow-tags
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
 
-  build:
+  build-macos:
     needs: [prepare-tag]
     if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
-    name: Build ${{ matrix.asset_name }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: hardware-forge-macos-arm64
-            archive_name: hardware-forge-macos-arm64.tar.gz
-            ext: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: hardware-forge-macos-x86_64
-            archive_name: hardware-forge-macos-x86_64.tar.gz
-            ext: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            asset_name: hardware-forge-windows-x86_64.exe
-            archive_name: hardware-forge-windows-x86_64.zip
-            ext: ".exe"
-
+    name: Build macOS (arm64 + x86_64)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-tag.outputs.tag || github.ref }}
 
       - name: Ensure Metal Toolchain on macOS
-        if: runner.os == 'macOS'
         run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Install Rust toolchain & target
+      - name: Install Rust toolchain & macOS targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-macos-universal
 
-      - name: Build release binary
+      - name: Build and package macOS arm64 & x86_64
         env:
           HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
-        run: cargo build --release --target ${{ matrix.target }}
-
-      - name: Package macOS artifacts
-        if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/hardware-forge" "dist/${{ matrix.asset_name }}"
-          chmod +x "dist/${{ matrix.asset_name }}"
 
-          # Build proper macOS .app bundle with bespoke icon.icns for manual downloads
-          APP="dist/HardwareForge.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp "target/${{ matrix.target }}/release/hardware-forge" "$APP/Contents/MacOS/hardware-forge"
-          cp assets/icon.icns "$APP/Contents/Resources/AppIcon.icns"
-          cat > "$APP/Contents/Info.plist" << 'EOF'
+          package_target() {
+            local target="$1"
+            local asset="$2"
+            local archive="$3"
+
+            cargo build --release --target "$target"
+            cp "target/${target}/release/hardware-forge" "dist/${asset}"
+            chmod +x "dist/${asset}"
+
+            local app="dist/HardwareForge.app"
+            rm -rf "$app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            cp "target/${target}/release/hardware-forge" "$app/Contents/MacOS/hardware-forge"
+            cp assets/icon.icns "$app/Contents/Resources/AppIcon.icns"
+            cat > "$app/Contents/Info.plist" << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -117,26 +100,60 @@ jobs:
           </dict>
           </plist>
           EOF
-          tar -czf "dist/${{ matrix.archive_name }}" -C dist HardwareForge.app
-          rm -rf "$APP"
+            tar -czf "dist/${archive}" -C dist HardwareForge.app
+            rm -rf "$app"
+          }
+
+          package_target aarch64-apple-darwin hardware-forge-macos-arm64 hardware-forge-macos-arm64.tar.gz
+          package_target x86_64-apple-darwin hardware-forge-macos-x86_64 hardware-forge-macos-x86_64.tar.gz
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardware-forge-macos
+          path: dist/*
+
+  build-windows:
+    needs: [prepare-tag]
+    if: always() && (needs.prepare-tag.result == 'success' || needs.prepare-tag.result == 'skipped')
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-tag.outputs.tag || github.ref }}
+
+      - name: Install Rust toolchain & Windows target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        env:
+          HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package Windows artifacts
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/hardware-forge.exe" "dist/${{ matrix.asset_name }}"
-          Compress-Archive -Path "target/${{ matrix.target }}/release/hardware-forge.exe" -DestinationPath "dist/${{ matrix.archive_name }}"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" "dist/hardware-forge-windows-x86_64.exe"
+          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" -DestinationPath "dist/hardware-forge-windows-x86_64.zip"
 
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
+          name: hardware-forge-windows-x86_64
           path: dist/*
 
   publish-release:
-    needs: [prepare-tag, build]
-    if: always() && needs.build.result == 'success'
+    needs: [prepare-tag, build-macos, build-windows]
+    if: always() && needs.build-macos.result == 'success' && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
