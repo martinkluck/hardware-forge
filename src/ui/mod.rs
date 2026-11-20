@@ -29,9 +29,12 @@ use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSett
 use crate::profiles::{self, CustomProfileSettings, ProfileKind, Recommendation};
 use crate::updater::{self, CURRENT_VERSION, UpdateCheckOutcome, UpdateInfo};
 use gpui::{
-    App, Context, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent,
-    MouseMoveEvent, SharedString, Window, div, img, prelude::*, px, rgb,
+    App, Context, FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyBinding,
+    KeyDownEvent, Menu, MenuItem, MouseMoveEvent, SharedString, Window, actions, div, img,
+    prelude::*, px, rgb,
 };
+
+actions!(hardware_forge, [Quit]);
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,6 +106,7 @@ struct AsyncBridge {
     update_status: Option<String>,
     available_update: Option<UpdateInfo>,
     updater_busy: bool,
+    update_installed: bool,
     banner_message: Option<(String, bool)>, // (text, is_error)
 }
 
@@ -1016,6 +1020,33 @@ impl HardwareForgeApp {
         cx.notify();
     }
 
+    fn restart_app(&mut self, cx: &mut Context<Self>) {
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(target_os = "macos")]
+            {
+                // If running inside a .app bundle (Contents/MacOS/hardware-forge), relaunch via `open -n`.
+                let app_bundle = exe
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+                if let Some(bundle) = app_bundle {
+                    let _ = std::process::Command::new("open")
+                        .arg("-n")
+                        .arg(bundle)
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new(&exe).spawn();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = std::process::Command::new(&exe).spawn();
+            }
+        }
+        cx.quit();
+    }
+
     fn trigger_update_install(&mut self, cx: &mut Context<Self>) {
         let Some(token) = self.config.effective_update_token() else {
             return;
@@ -1045,10 +1076,11 @@ impl HardwareForgeApp {
                 match res {
                     Ok(()) => {
                         guard.update_status = Some(format!(
-                            "Actualización v{} instalada y verificada. Reiniciá HardwareForge para usarla.",
+                            "Actualización v{} instalada y verificada. Hacé clic en \"Reiniciar HardwareForge ahora\" para usarla.",
                             info.latest_version
                         ));
                         guard.available_update = None;
+                        guard.update_installed = true;
                     }
                     Err(err) => {
                         guard.update_status =
@@ -3967,6 +3999,7 @@ impl HardwareForgeApp {
         update_status: &Option<String>,
         available: &Option<UpdateInfo>,
         busy: bool,
+        update_installed: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let token_configured = self.config.effective_update_token().is_some();
@@ -4085,6 +4118,30 @@ impl HardwareForgeApp {
                                                 .child("Descargar, verificar SHA-256 y actualizar"),
                                         ),
                                 )
+                            })
+                            .when(update_installed, |el| {
+                                el.child(
+                                    div()
+                                        .id("restart-after-update-btn")
+                                        .px(px(14.))
+                                        .py(px(8.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(rgb(0x0D2B22))
+                                        .border_1()
+                                        .border_color(rgb(theme::STATUS_PASS))
+                                        .hover(|s| s.bg(rgb(0x133E31)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.restart_app(cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::STATUS_PASS))
+                                                .child("Reiniciar HardwareForge ahora"),
+                                        ),
+                                )
                             }),
                     ),
             )
@@ -4189,6 +4246,7 @@ impl Render for HardwareForgeApp {
             update_status,
             available,
             busy,
+            update_installed,
             banner,
         ) = match self.bridge.lock() {
             Ok(g) => (
@@ -4211,6 +4269,7 @@ impl Render for HardwareForgeApp {
                 g.update_status.clone(),
                 g.available_update.clone(),
                 g.updater_busy,
+                g.update_installed,
                 g.banner_message.clone(),
             ),
             Err(_) => (
@@ -4232,6 +4291,7 @@ impl Render for HardwareForgeApp {
                 false,
                 None,
                 None,
+                false,
                 false,
                 None,
             ),
@@ -4263,7 +4323,7 @@ impl Render for HardwareForgeApp {
                 .render_snapshots(&system_state, &snapshots, cx)
                 .into_any_element(),
             ActiveTab::Settings => self
-                .render_settings(&update_status, &available, busy, cx)
+                .render_settings(&update_status, &available, busy, update_installed, cx)
                 .into_any_element(),
         };
 
@@ -4330,6 +4390,23 @@ impl Render for HardwareForgeApp {
 /// Launches the native GPUI desktop window for HardwareForge.
 pub fn run_gui() {
     gpui::Application::new().run(|cx: &mut App| {
+        cx.activate(true);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+        ]);
+        cx.set_menus(vec![Menu {
+            name: SharedString::from("HardwareForge"),
+            items: vec![MenuItem::action("Salir de HardwareForge", Quit)],
+        }]);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = gpui::Bounds::centered(None, gpui::size(px(1220.), px(820.)), cx);
         let _ = cx.open_window(
             gpui::WindowOptions {
