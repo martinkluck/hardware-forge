@@ -1,6 +1,6 @@
 [package]
 name = "hardware-forge"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 description = "Cross-platform hardware diagnostics, system stress testing, and performance profile optimizer built with Rust and GPUI."
 license = "MIT"
