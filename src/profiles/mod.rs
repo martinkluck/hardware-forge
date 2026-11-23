@@ -272,7 +272,9 @@ pub fn evaluate_profile_with_custom(
             .into_iter()
             .map(|(key, target, impact, rationale)| {
                 let current_value = current.value_of(key);
-                let already_optimal = normalize(&current_value) == normalize(target);
+                let normalized_cur = normalize(&current_value);
+                let already_optimal =
+                    normalized_cur == "n/a" || normalized_cur == normalize(target);
                 Recommendation {
                     key,
                     category: key.category().to_string(),
@@ -471,7 +473,8 @@ pub fn evaluate_profile_with_custom(
         .into_iter()
         .map(|(key, target, impact, rationale)| {
             let current_value = current.value_of(key);
-            let already_optimal = normalize(&current_value) == normalize(target);
+            let normalized_cur = normalize(&current_value);
+            let already_optimal = normalized_cur == "n/a" || normalized_cur == normalize(target);
             Recommendation {
                 key,
                 category: key.category().to_string(),

@@ -107,7 +107,19 @@ impl Optimizer {
         })?;
 
         let plan = adapter.build_apply_plan(changes);
-        let report = adapter.execute_plan(&plan)?;
+        let report = match adapter.execute_plan(&plan) {
+            Ok(rep) => rep,
+            Err(err) => {
+                let _ = fs::remove_file(&snapshot_path);
+                return Err(err);
+            }
+        };
+        if !report.succeeded
+            && report.applied_count == 0
+            && report.stderr.to_ascii_lowercase().contains("cancelada")
+        {
+            let _ = fs::remove_file(&snapshot_path);
+        }
         Ok((snapshot, report))
     }
 
@@ -167,6 +179,12 @@ impl Optimizer {
         let restore_changes: Vec<SettingChange> = snapshot
             .applied_keys
             .iter()
+            .filter(|&&key| {
+                !snapshot
+                    .previous_state
+                    .value_of(key)
+                    .eq_ignore_ascii_case("n/a")
+            })
             .map(|&key| {
                 snapshot
                     .previous_state

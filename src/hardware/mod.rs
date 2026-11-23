@@ -7,6 +7,7 @@
 use crate::platform::{HardwareExtras, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::time::Instant;
 use sysinfo::{Components, Disks, Networks, ProcessesToUpdate, System};
 
 /// Maximum number of historical samples retained for live telemetry charts.
@@ -60,6 +61,15 @@ pub struct ProcessSummary {
     pub memory_mb: f64,
 }
 
+/// Extra hardware live GPU reading (temperature, utilization, VRAM) when available.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveGpuMetrics {
+    pub temp_celsius: f32,
+    pub usage_percent: u8,
+    pub vram_used_mb: u32,
+    pub vram_total_mb: u32,
+}
+
 /// Immutable telemetry snapshot consumed by the GPUI views.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
@@ -78,6 +88,7 @@ pub struct HardwareSnapshot {
     pub ram_usage_percent: f32,
     pub swap_used_gb: f64,
     pub max_temp_celsius: Option<f32>,
+    pub gpu_live: Option<LiveGpuMetrics>,
     pub disks: Vec<DiskSnapshot>,
     pub networks: Vec<NetworkSnapshot>,
     pub top_processes_ram: Vec<ProcessSummary>,
@@ -99,6 +110,10 @@ pub struct TelemetryCollector {
     extras: HardwareExtras,
     cpu_history: VecDeque<f32>,
     ram_history: VecDeque<f32>,
+    last_sample_at: Instant,
+    nvidia_smi_ok: bool,
+    sample_tick: u32,
+    last_gpu_live: Option<LiveGpuMetrics>,
 }
 
 impl TelemetryCollector {
@@ -120,11 +135,22 @@ impl TelemetryCollector {
             extras,
             cpu_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             ram_history: VecDeque::with_capacity(HISTORY_CAPACITY),
+            last_sample_at: Instant::now(),
+            nvidia_smi_ok: cfg!(target_os = "windows"),
+            sample_tick: 0,
+            last_gpu_live: None,
         }
     }
 
     /// Samples current hardware metrics and returns an immutable [`HardwareSnapshot`].
     pub fn sample(&mut self) -> HardwareSnapshot {
+        let now = Instant::now();
+        let elapsed_secs = now
+            .duration_since(self.last_sample_at)
+            .as_secs_f64()
+            .max(0.1);
+        self.last_sample_at = now;
+
         self.system.refresh_cpu_all();
         self.system.refresh_memory();
         self.system.refresh_processes(ProcessesToUpdate::All, true);
@@ -158,12 +184,28 @@ impl TelemetryCollector {
         push_bounded(&mut self.cpu_history, cpu_usage);
         push_bounded(&mut self.ram_history, ram_usage_percent);
 
-        let max_temp_celsius = self
+        // ponytail: sample nvidia-smi every 2 ticks (~2s) to keep overhead near zero;
+        // disables itself on first missing/failed probe on non-NVIDIA machines.
+        if self.nvidia_smi_ok && self.sample_tick.is_multiple_of(2) {
+            match sample_nvidia_gpu() {
+                Some(m) => self.last_gpu_live = Some(m),
+                None => self.nvidia_smi_ok = false,
+            }
+        }
+        self.sample_tick = self.sample_tick.wrapping_add(1);
+
+        let sensor_temp = self
             .components
             .iter()
             .filter_map(|c| c.temperature())
             .filter(|t| *t > 10.0 && *t < 130.0)
             .reduce(f32::max);
+        let gpu_temp = self
+            .last_gpu_live
+            .as_ref()
+            .map(|g| g.temp_celsius)
+            .filter(|t| *t > 10.0 && *t < 130.0);
+        let max_temp_celsius = sensor_temp.into_iter().chain(gpu_temp).reduce(f32::max);
 
         let disks: Vec<DiskSnapshot> = self
             .disks
@@ -191,22 +233,29 @@ impl TelemetryCollector {
             .iter()
             .filter(|(name, data)| {
                 let n = name.to_string_lossy();
-                let is_virtual = n.starts_with("lo")
-                    || n.starts_with("utun")
-                    || n.starts_with("awdl")
-                    || n.starts_with("llw")
-                    || n.starts_with("anpi")
-                    || n.starts_with("bridge")
-                    || n.starts_with("gif")
-                    || n.starts_with("stf")
-                    || n.starts_with("ap");
+                let lower = n.to_ascii_lowercase();
+                let is_virtual = lower.starts_with("lo")
+                    || lower.starts_with("utun")
+                    || lower.starts_with("awdl")
+                    || lower.starts_with("llw")
+                    || lower.starts_with("anpi")
+                    || lower.starts_with("bridge")
+                    || lower.starts_with("gif")
+                    || lower.starts_with("stf")
+                    || lower.starts_with("ap")
+                    || lower.starts_with("vethernet")
+                    || lower.contains("hyper-v")
+                    || lower.contains("wsl")
+                    || lower.contains("loopback")
+                    || lower.contains("teredo")
+                    || lower.contains("isatap");
                 !is_virtual && (data.total_received() > 0 || data.total_transmitted() > 0)
             })
             .take(4)
             .map(|(name, data)| NetworkSnapshot {
                 name: name.to_string_lossy().into_owned(),
-                rx_kb_per_sec: data.received() as f64 / 1024.0,
-                tx_kb_per_sec: data.transmitted() as f64 / 1024.0,
+                rx_kb_per_sec: (data.received() as f64 / 1024.0) / elapsed_secs,
+                tx_kb_per_sec: (data.transmitted() as f64 / 1024.0) / elapsed_secs,
                 total_rx_mb: data.total_received() as f64 / (1024.0 * 1024.0),
                 total_tx_mb: data.total_transmitted() as f64 / (1024.0 * 1024.0),
             })
@@ -249,6 +298,7 @@ impl TelemetryCollector {
             ram_usage_percent,
             swap_used_gb,
             max_temp_celsius,
+            gpu_live: self.last_gpu_live.clone(),
             disks,
             networks,
             top_processes_ram,
@@ -335,6 +385,45 @@ fn bytes_to_gb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
+/// Parses `nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits`.
+pub fn parse_nvidia_smi_csv(raw: &str) -> Option<LiveGpuMetrics> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?;
+    let mut parts = line.split(',').map(str::trim);
+    let temp_celsius = parts.next()?.parse::<f32>().ok()?;
+    let usage_percent = parts.next()?.parse::<f32>().ok()?.clamp(0.0, 100.0) as u8;
+    let vram_used_mb = parts.next()?.parse::<f32>().ok()?.max(0.0) as u32;
+    let vram_total_mb = parts.next()?.parse::<f32>().ok()?.max(0.0) as u32;
+    Some(LiveGpuMetrics {
+        temp_celsius,
+        usage_percent,
+        vram_used_mb,
+        vram_total_mb,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn sample_nvidia_gpu() -> Option<LiveGpuMetrics> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("nvidia-smi")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "--query-gpu=temperature.gpu,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sample_nvidia_gpu() -> Option<LiveGpuMetrics> {
+    None
+}
+
 /// Returns `true` if a process name belongs to a critical OS daemon/service
 /// that HardwareForge must never terminate.
 pub fn is_protected_process(name: &str) -> bool {
@@ -415,5 +504,14 @@ mod tests {
         let (score, status, _) = compute_health_score(42.0, Some(52.0), &disks);
         assert_eq!(score, 100);
         assert_eq!(status, HealthStatus::Pass);
+    }
+
+    #[test]
+    fn parses_nvidia_smi_csv_with_float_temp() {
+        let gpu = parse_nvidia_smi_csv("42.94, 28, 2416, 12288\r\n").unwrap();
+        assert!((gpu.temp_celsius - 42.94).abs() < 0.01);
+        assert_eq!(gpu.usage_percent, 28);
+        assert_eq!(gpu.vram_used_mb, 2416);
+        assert_eq!(gpu.vram_total_mb, 12288);
     }
 }

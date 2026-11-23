@@ -21,6 +21,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Standard Windows Power Plan GUIDs.
 const SCHEME_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const SCHEME_HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+const SCHEME_ULTIMATE_PERFORMANCE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
 const SCHEME_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
 
 #[derive(Debug, Default, Deserialize)]
@@ -29,6 +30,10 @@ struct WinStateJson {
     iface: String,
     #[serde(default)]
     dns: String,
+    #[serde(default)]
+    eee: String,
+    #[serde(default)]
+    int_mod: String,
     #[serde(default)]
     game_mode: Option<u32>,
     #[serde(default)]
@@ -49,6 +54,18 @@ struct WinExtrasJson {
     link_speed: String,
 }
 
+/// Shared PowerShell snippet selecting the primary physical active adapter
+/// (via IPv4 default route + HardwareInterface), avoiding WSL/Hyper-V virtual switches.
+const PS_SELECT_PRIMARY_ADAPTER: &str = r#"
+$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+$phys = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.HardwareInterface -eq $true }
+$net = $null
+if ($route) { $net = $phys | Where-Object { $_.ifIndex -eq $route.ifIndex } | Select-Object -First 1 }
+if (-not $net) { $net = $phys | Select-Object -First 1 }
+if (-not $net) { $net = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.Name -notlike 'vEthernet*' -and $_.Name -notlike '*WSL*' } | Select-Object -First 1 }
+if (-not $net) { $net = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1 }
+"#;
+
 /// Native Windows system adapter.
 pub struct WindowsAdapter;
 
@@ -61,31 +78,48 @@ impl SystemAdapter for WindowsAdapter {
         let scheme_out = run_stdout("powercfg", &["/getactivescheme"]).unwrap_or_default();
         let power_mode = parse_windows_power_scheme(&scheme_out);
 
-        // Single consolidated PowerShell call returning JSON (avoids 4x cold-start overhead).
-        let ps_script = r#"
-$iface = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1 -ExpandProperty Name)
-if (-not $iface) { $iface = 'Ethernet' }
-$dnsList = (Get-DnsClientServerAddress -InterfaceAlias $iface -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ServerAddresses)
-$dns = if ($dnsList) { $dnsList -join ', ' } else { '' }
+        let standby_out = run_stdout(
+            "powercfg",
+            &["/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"],
+        )
+        .unwrap_or_default();
+        let video_out = run_stdout(
+            "powercfg",
+            &["/query", "SCHEME_CURRENT", "SUB_VIDEO", "VIDEOIDLE"],
+        )
+        .unwrap_or_default();
+        let ac_sleep_minutes = resolve_windows_ac_sleep_minutes(&standby_out, &video_out);
+
+        // Single consolidated PowerShell call returning JSON (avoids multiple cold-start overheads).
+        let ps_script = format!(
+            r#"{PS_SELECT_PRIMARY_ADAPTER}
+$iface = if ($net) {{ $net.Name }} else {{ 'Ethernet' }}
+$dns = ''
+if ($net -and $net.InterfaceGuid) {{
+  $tcpReg = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($net.InterfaceGuid)" -ErrorAction SilentlyContinue
+  if ($tcpReg -and $tcpReg.NameServer) {{
+    $parts = ($tcpReg.NameServer -split '[,\s]+' | Where-Object {{ $_.Trim() -ne '' }})
+    if ($parts) {{ $dns = $parts -join ', ' }}
+  }}
+}}
+$eeeProp = Get-NetAdapterAdvancedProperty -Name $iface -RegistryKeyword '*EEE' -ErrorAction SilentlyContinue | Select-Object -First 1
+$eee = if ($eeeProp) {{ "$($eeeProp.RegistryValue -join ',')" }} else {{ '' }}
+$imProp = Get-NetAdapterAdvancedProperty -Name $iface -RegistryKeyword '*InterruptModeration' -ErrorAction SilentlyContinue | Select-Object -First 1
+$intMod = if ($imProp) {{ "$($imProp.RegistryValue -join ',')" }} else {{ '' }}
 $gm = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled
 $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation
-@{ iface = "$iface"; dns = "$dns"; game_mode = $gm; priority = $pr } | ConvertTo-Json -Compress
-"#;
+@{{ iface = "$iface"; dns = "$dns"; eee = "$eee"; int_mod = "$intMod"; game_mode = $gm; priority = $pr }} | ConvertTo-Json -Compress
+"#
+        );
 
-        let parsed: WinStateJson = run_ps(ps_script)
+        let parsed: WinStateJson = run_ps(&ps_script)
             .and_then(|raw| serde_json::from_str(raw.trim()).ok())
             .unwrap_or_default();
 
-        let primary_network_service = if parsed.iface.trim().is_empty() {
-            "Ethernet".to_string()
-        } else {
-            parsed.iface.trim().to_string()
-        };
-        let dns_servers = if parsed.dns.trim().is_empty() {
-            "system".to_string()
-        } else {
-            parsed.dns.trim().to_string()
-        };
+        let primary_network_service = non_empty_or(parsed.iface, "Ethernet");
+        let dns_servers = non_empty_or(parsed.dns, "system");
+        let network_power_saving = parse_nic_toggle(&parsed.eee, "disabled", "enabled");
+        let network_low_latency = parse_nic_toggle(&parsed.int_mod, "optimized", "default");
         let game_mode = if parsed.game_mode == Some(1) {
             "enabled".to_string()
         } else {
@@ -101,33 +135,50 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
             platform: PlatformKind::Windows,
             primary_network_service,
             power_mode,
-            ac_sleep_minutes: 15,
+            ac_sleep_minutes,
             dns_servers,
-            network_power_saving: "enabled".to_string(),
-            network_low_latency: "default".to_string(),
+            network_power_saving,
+            network_low_latency,
             game_mode,
             foreground_priority,
         })
     }
 
     fn read_hardware_extras(&self) -> HardwareExtras {
-        let ps_script = r#"
+        let ps_script = format!(
+            r#"{PS_SELECT_PRIMARY_ADAPTER}
 $gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name)
-$disk = (Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty HealthStatus)
+$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+$diskSummary = ''
+if ($disks.Count -gt 0) {{
+  $bad = @($disks | Where-Object {{ $_.HealthStatus -ne 'Healthy' }})
+  if ($bad.Count -gt 0) {{
+    $names = ($bad | ForEach-Object {{ "$($_.FriendlyName): $($_.HealthStatus)" }}) -join ', '
+    $diskSummary = "SMART Alerta ($names)"
+  }} else {{
+    $diskSummary = "SMART Healthy ($($disks.Count) discos)"
+  }}
+}}
 $batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
-$ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Speed)
-$net = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1)
-$link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
-@{
-  gpu = if ($gpu) { "$gpu" } else { '' }
-  disk = if ($disk) { "SMART $disk" } else { '' }
-  battery = if ($batt) { "$batt%" } else { '' }
-  ram = if ($ram) { "$ram MHz" } else { '' }
+$ramSticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+$ramSummary = ''
+if ($ramSticks.Count -gt 0) {{
+  $spd = $ramSticks[0].ConfiguredClockSpeed
+  if (-not $spd) {{ $spd = $ramSticks[0].Speed }}
+  if ($spd) {{ $ramSummary = "$($ramSticks.Count) módulos · $spd MHz" }}
+}}
+$link = if ($net) {{ "$($net.Name) · $($net.LinkSpeed)" }} else {{ '' }}
+@{{
+  gpu = if ($gpu) {{ "$gpu" }} else {{ '' }}
+  disk = "$diskSummary"
+  battery = if ($batt) {{ "$batt%" }} else {{ '' }}
+  ram = "$ramSummary"
   link_speed = "$link"
-} | ConvertTo-Json -Compress
-"#;
+}} | ConvertTo-Json -Compress
+"#
+        );
 
-        let parsed: WinExtrasJson = run_ps(ps_script)
+        let parsed: WinExtrasJson = run_ps(&ps_script)
             .and_then(|raw| serde_json::from_str(raw.trim()).ok())
             .unwrap_or_default();
 
@@ -159,13 +210,21 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
             });
         }
 
-        let script_path =
-            std::env::temp_dir().join(format!("hardware-forge-apply-{}.ps1", std::process::id()));
-        let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("hardware-forge-apply-{pid}.ps1"));
+        let err_path = std::env::temp_dir().join(format!("hardware-forge-apply-{pid}.err.txt"));
+        let _ = fs::remove_file(&err_path);
+
+        let err_escaped = ps_escape(&err_path.to_string_lossy());
+        let mut script = String::from("$ErrorActionPreference = 'Stop'\ntry {\n");
         for cmd in &plan.commands {
+            script.push_str("  ");
             script.push_str(&cmd.command_preview);
             script.push('\n');
         }
+        script.push_str(&format!(
+            "}} catch {{\n  ($_ | Out-String) | Set-Content -Path '{err_escaped}' -Encoding UTF8\n  exit 1\n}}\n"
+        ));
         fs::write(&script_path, &script)
             .with_context(|| "No se pudo crear el script temporal PowerShell")?;
 
@@ -179,8 +238,7 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
                     "Bypass",
                     "-Command",
                     &format!(
-                        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'; exit $p.ExitCode",
-                        escaped
+                        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{escaped}'); exit $p.ExitCode }} catch {{ Write-Error $_.Exception.Message; exit 1223 }}"
                     ),
                 ])
                 .output()
@@ -199,7 +257,17 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
                 .with_context(|| "No se pudo ejecutar PowerShell")?
         };
 
+        let captured_err = fs::read_to_string(&err_path).unwrap_or_default();
         let _ = fs::remove_file(&script_path);
+        let _ = fs::remove_file(&err_path);
+
+        let stderr = if !captured_err.trim().is_empty() {
+            captured_err
+        } else if output.status.code() == Some(1223) {
+            "Autorización de administrador (UAC) cancelada por el usuario.".to_string()
+        } else {
+            String::from_utf8_lossy(&output.stderr).to_string()
+        };
 
         Ok(ExecutionReport {
             applied_count: if output.status.success() {
@@ -208,7 +276,7 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
                 0
             },
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stderr,
             succeeded: output.status.success(),
         })
     }
@@ -224,10 +292,14 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 "high_performance" => SCHEME_HIGH_PERFORMANCE,
                 _ => SCHEME_BALANCED,
             };
+            // On Windows 11 Modern Standby laptops, High Performance / Power Saver may not
+            // exist yet; fall back to duplicating the built-in scheme GUID if /setactive fails.
             PlannedCommand {
                 key: change.key,
                 description: format!("Activar plan de energía '{}'", change.target_value),
-                command_preview: format!("powercfg /setactive {}", guid),
+                command_preview: format!(
+                    "powercfg /setactive {guid} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {guid} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
+                ),
                 requires_elevation: true,
             }
         }
@@ -273,33 +345,39 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             }
         }
         SettingKey::NetworkPowerSaving => {
-            let val = if change.target_value == "disabled" {
-                "Disabled"
+            let reg_val = if change.target_value == "disabled" {
+                0
             } else {
-                "Enabled"
+                1
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Energy-Efficient Ethernet -> {}", val),
+                description: format!(
+                    "Energy-Efficient Ethernet (*EEE) -> {}",
+                    change.target_value
+                ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -DisplayName 'Energy-Efficient Ethernet' -DisplayValue '{}' -ErrorAction SilentlyContinue",
-                    iface, val
+                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*EEE' -RegistryValue {}",
+                    iface, reg_val
                 ),
                 requires_elevation: true,
             }
         }
         SettingKey::NetworkLowLatency => {
-            let val = if change.target_value == "optimized" {
-                "Disabled"
+            let reg_val = if change.target_value == "optimized" {
+                0
             } else {
-                "Enabled"
+                1
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Interrupt Moderation en adaptador -> {}", val),
+                description: format!(
+                    "Interrupt Moderation (*InterruptModeration) -> {}",
+                    if reg_val == 0 { "Disabled" } else { "Enabled" }
+                ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -DisplayName 'Interrupt Moderation' -DisplayValue '{}' -ErrorAction SilentlyContinue",
-                    iface, val
+                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*InterruptModeration' -RegistryValue {}",
+                    iface, reg_val
                 ),
                 requires_elevation: true,
             }
@@ -314,7 +392,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 key: change.key,
                 description: format!("Windows Game Mode -> {}", change.target_value),
                 command_preview: format!(
-                    "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\GameBar' -Name 'AutoGameModeEnabled' -Type DWord -Value {}",
+                    "if (-not (Test-Path 'HKCU:\\Software\\Microsoft\\GameBar')) {{ New-Item -Path 'HKCU:\\Software\\Microsoft\\GameBar' -Force | Out-Null }}; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\GameBar' -Name 'AutoGameModeEnabled' -Type DWord -Value {}",
                     val
                 ),
                 requires_elevation: false,
@@ -349,11 +427,70 @@ fn non_empty_or(value: String, fallback: &str) -> String {
     }
 }
 
+fn parse_nic_toggle(raw: &str, when_zero: &str, when_nonzero: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "n/a".to_string()
+    } else if trimmed == "0" || trimmed.eq_ignore_ascii_case("disabled") {
+        when_zero.to_string()
+    } else {
+        when_nonzero.to_string()
+    }
+}
+
+/// Parses the Current AC Power Setting Index (in seconds) from `powercfg /query`
+/// output in a locale-agnostic way (works on English, Spanish, and other Windows UI languages).
+fn parse_powercfg_ac_minutes(output: &str) -> Option<u32> {
+    let mut hex_values: Vec<u32> = Vec::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(hex_token) = line
+            .split_whitespace()
+            .rev()
+            .find(|tok| tok.starts_with("0x") || tok.starts_with("0X"))
+            && let Ok(secs) = u32::from_str_radix(&hex_token[2..], 16)
+        {
+            let mins = if secs == 0 { 0 } else { (secs / 60).max(1) };
+            if lower.contains("ac power setting")
+                || lower.contains("ca actual")
+                || lower.contains("current ac")
+            {
+                return Some(mins);
+            }
+            hex_values.push(mins);
+        }
+    }
+    // In `powercfg /query`, the final two hex indices are always (AC, DC).
+    (hex_values.len() >= 2).then(|| hex_values[hex_values.len() - 2])
+}
+
+fn resolve_windows_ac_sleep_minutes(standby_out: &str, video_out: &str) -> u32 {
+    match (
+        parse_powercfg_ac_minutes(standby_out),
+        parse_powercfg_ac_minutes(video_out),
+    ) {
+        (Some(s), Some(v)) => {
+            if s > 0 {
+                s
+            } else {
+                v
+            }
+        }
+        (Some(s), None) => s,
+        (None, Some(v)) => v,
+        (None, None) => 15,
+    }
+}
+
 fn parse_windows_power_scheme(output: &str) -> String {
     let lower = output.to_ascii_lowercase();
     if lower.contains(SCHEME_HIGH_PERFORMANCE)
+        || lower.contains(SCHEME_ULTIMATE_PERFORMANCE)
         || lower.contains("high performance")
+        || lower.contains("ultimate performance")
         || lower.contains("alto rendimiento")
+        || lower.contains("máximo rendimiento")
+        || lower.contains("maximo rendimiento")
     {
         "high_performance".to_string()
     } else if lower.contains(SCHEME_POWER_SAVER)
@@ -388,4 +525,81 @@ fn run_ps(script: &str) -> Option<String> {
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", script],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_powercfg_ac_minutes_english_and_spanish() {
+        let en = "\
+  Power Setting GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (Sleep after)
+    Minimum Possible Setting: 0x00000000
+    Maximum Possible Setting: 0xffffffff
+    Current AC Power Setting Index: 0x00000384
+    Current DC Power Setting Index: 0x0000012c
+";
+        assert_eq!(parse_powercfg_ac_minutes(en), Some(15));
+
+        let es = "\
+  GUID de configuración de energía: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (Suspender tras)
+    Configuración mínima posible: 0x00000000
+    Configuración máxima posible: 0xffffffff
+    Índice de configuración de energía CA actual: 0x00000000
+    Índice de configuración de energía CC actual: 0x00000258
+";
+        assert_eq!(parse_powercfg_ac_minutes(es), Some(0));
+    }
+
+    #[test]
+    fn resolves_ac_sleep_combining_standby_and_video() {
+        let zero = "Current AC Power Setting Index: 0x00000000\nCurrent DC Power Setting Index: 0x00000258\n";
+        let fifteen = "Current AC Power Setting Index: 0x00000384\nCurrent DC Power Setting Index: 0x00000258\n";
+        assert_eq!(resolve_windows_ac_sleep_minutes(zero, zero), 0);
+        assert_eq!(resolve_windows_ac_sleep_minutes(zero, fifteen), 15);
+        assert_eq!(resolve_windows_ac_sleep_minutes(fifteen, zero), 15);
+    }
+
+    #[test]
+    fn parses_nic_advanced_property_states() {
+        assert_eq!(parse_nic_toggle("0", "disabled", "enabled"), "disabled");
+        assert_eq!(parse_nic_toggle("1", "disabled", "enabled"), "enabled");
+        assert_eq!(parse_nic_toggle("", "disabled", "enabled"), "n/a");
+
+        assert_eq!(parse_nic_toggle("0", "optimized", "default"), "optimized");
+        assert_eq!(parse_nic_toggle("1", "optimized", "default"), "default");
+        assert_eq!(parse_nic_toggle("", "optimized", "default"), "n/a");
+        assert_eq!(
+            parse_windows_power_scheme(
+                "Power Scheme GUID: e9a42b02-d5df-448d-aa00-03f14749eb61 (Ultimate Performance)"
+            ),
+            "high_performance"
+        );
+    }
+
+    #[test]
+    fn builds_language_independent_nic_commands() {
+        let eee = command_for_change(&SettingChange {
+            key: SettingKey::NetworkPowerSaving,
+            previous_value: "enabled".into(),
+            target_value: "disabled".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert_eq!(
+            eee.command_preview,
+            "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE' -RegistryValue 0"
+        );
+
+        let im = command_for_change(&SettingChange {
+            key: SettingKey::NetworkLowLatency,
+            previous_value: "default".into(),
+            target_value: "optimized".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert_eq!(
+            im.command_preview,
+            "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*InterruptModeration' -RegistryValue 0"
+        );
+    }
 }

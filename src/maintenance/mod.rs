@@ -99,7 +99,36 @@ pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
         file_count: count,
     });
 
-    // 2. macOS DiagnosticReports / Crash logs (safe diagnostic logs).
+    // 2. Windows safe user crash dumps & DirectX shader cache.
+    #[cfg(target_os = "windows")]
+    if let Some(local_app) = dirs::data_local_dir() {
+        for (id, label, sub) in [
+            (
+                "win-crash-dumps",
+                "Volcados de errores de aplicaciones (CrashDumps)",
+                "CrashDumps",
+            ),
+            (
+                "win-d3ds-cache",
+                "Caché de shaders DirectX (D3DSCache)",
+                "D3DSCache",
+            ),
+        ] {
+            let dir = local_app.join(sub);
+            if dir.exists() {
+                let (b, c) = measure_dir_shallow(&dir, 2);
+                targets.push(TempCacheTarget {
+                    id: id.into(),
+                    label: label.into(),
+                    path: dir,
+                    size_bytes: b,
+                    file_count: c,
+                });
+            }
+        }
+    }
+
+    // 3. macOS DiagnosticReports / Crash logs (safe diagnostic logs).
     #[cfg(target_os = "macos")]
     if let Some(home) = dirs::home_dir() {
         let diag = home.join("Library/Logs/DiagnosticReports");
@@ -118,7 +147,9 @@ pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
     targets
 }
 
-/// Safely removes regular files inside `dir`, skipping any locked/in-use files.
+/// Safely removes regular files inside `dir` (and immediate subdirectories up to
+/// the same safe depth scanned by [`scan_temp_caches`]), never following symlinks
+/// and skipping any locked/in-use files.
 pub fn clean_temp_dir(dir: &Path) -> Result<CleanReport> {
     if !dir.exists() {
         return Ok(CleanReport {
@@ -128,32 +159,46 @@ pub fn clean_temp_dir(dir: &Path) -> Result<CleanReport> {
         });
     }
 
-    let mut freed_bytes = 0u64;
-    let mut removed_files = 0usize;
-    let mut skipped_locked = 0usize;
+    let mut report = CleanReport {
+        freed_bytes: 0,
+        removed_files: 0,
+        skipped_locked: 0,
+    };
+    clean_dir_shallow(dir, 2, &mut report)?;
+    Ok(report)
+}
 
+fn clean_dir_shallow(dir: &Path, max_depth: usize, report: &mut CleanReport) -> Result<()> {
+    if max_depth == 0 {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)
         .with_context(|| format!("No se pudo leer {}", dir.display()))?
         .flatten()
     {
         let path = entry.path();
-        if path.is_file() {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            let len = meta.len();
             match fs::remove_file(&path) {
                 Ok(()) => {
-                    freed_bytes += len;
-                    removed_files += 1;
+                    report.freed_bytes += len;
+                    report.removed_files += 1;
                 }
-                Err(_) => skipped_locked += 1,
+                Err(_) => report.skipped_locked += 1,
             }
+        } else if meta.is_dir() && max_depth > 1 {
+            let _ = clean_dir_shallow(&path, max_depth - 1, report);
+            // Remove subdirectory only if it is now empty.
+            let _ = fs::remove_dir(&path);
         }
     }
-
-    Ok(CleanReport {
-        freed_bytes,
-        removed_files,
-        skipped_locked,
-    })
+    Ok(())
 }
 
 fn measure_dir_shallow(dir: &Path, max_depth: usize) -> (u64, usize) {
@@ -165,7 +210,10 @@ fn measure_dir_shallow(dir: &Path, max_depth: usize) -> (u64, usize) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 if meta.is_file() {
                     bytes += meta.len();
                     count += 1;
@@ -248,6 +296,8 @@ fn list_windows_startup_items() -> Vec<StartupItem> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
+$approvedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$approved = if (Test-Path $approvedPath) { Get-ItemProperty -Path $approvedPath -ErrorAction SilentlyContinue } else { $null }
 $res = @()
 foreach ($entry in @(
   @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Enabled = $true },
@@ -257,7 +307,16 @@ foreach ($entry in @(
     $props = Get-ItemProperty -Path $entry.Path
     foreach ($p in $props.PSObject.Properties) {
       if ($p.Name -notlike 'PS*') {
-        $res += @{ id = "$($p.Name)"; name = "$($p.Name)"; detail = "$($p.Value)"; enabled = $entry.Enabled }
+        $isEnabled = $entry.Enabled
+        $detail = "$($p.Value)"
+        if ($isEnabled -and $approved -and ($approved.PSObject.Properties.Name -contains $p.Name)) {
+          $bytes = $approved.($p.Name)
+          if ($bytes -and $bytes.Length -gt 0 -and (($bytes[0] -band 1) -eq 1)) {
+            $isEnabled = $false
+            $detail = "[Desactivado en Administrador de Tareas] $detail"
+          }
+        }
+        $res += @{ id = "$($p.Name)"; name = "$($p.Name.Trim())"; detail = $detail; enabled = $isEnabled }
       }
     }
   }
@@ -297,23 +356,35 @@ fn toggle_windows_startup_item(id: &str, enable: bool) -> Result<()> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let escaped = id.replace('\'', "''");
-    let (src, dst) = if enable {
-        (
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun",
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    let run_path = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    let dis_path = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun";
+    let app_path =
+        "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+    // Handles both HardwareForgeDisabledRun and Task Manager's StartupApproved\Run overrides.
+    let script = if enable {
+        format!(
+            "if (Test-Path '{dis_path}') {{ \
+               $p = Get-ItemProperty -Path '{dis_path}' -Name '{escaped}' -ErrorAction SilentlyContinue; \
+               if ($p) {{ \
+                 if (-not (Test-Path '{run_path}')) {{ New-Item -Path '{run_path}' -Force | Out-Null }}; \
+                 Set-ItemProperty -Path '{run_path}' -Name '{escaped}' -Value $p.'{escaped}'; \
+                 Remove-ItemProperty -Path '{dis_path}' -Name '{escaped}' -ErrorAction SilentlyContinue \
+               }} \
+             }}; \
+             if (Test-Path '{app_path}') {{ \
+               $ap = Get-ItemProperty -Path '{app_path}' -Name '{escaped}' -ErrorAction SilentlyContinue; \
+               if ($ap) {{ Set-ItemProperty -Path '{app_path}' -Name '{escaped}' -Value ([byte[]](2,0,0,0,0,0,0,0,0,0,0,0)) }} \
+             }}"
         )
     } else {
-        (
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun",
+        format!(
+            "if (-not (Test-Path '{dis_path}')) {{ New-Item -Path '{dis_path}' -Force | Out-Null }}; \
+             $val = (Get-ItemProperty -Path '{run_path}' -Name '{escaped}' -ErrorAction Stop).'{escaped}'; \
+             Set-ItemProperty -Path '{dis_path}' -Name '{escaped}' -Value $val; \
+             Remove-ItemProperty -Path '{run_path}' -Name '{escaped}'"
         )
     };
-    let script = format!(
-        "if (-not (Test-Path '{dst}')) {{ New-Item -Path '{dst}' -Force | Out-Null }}; \
-         $val = (Get-ItemProperty -Path '{src}' -Name '{escaped}' -ErrorAction Stop).'{escaped}'; \
-         Set-ItemProperty -Path '{dst}' -Name '{escaped}' -Value $val; \
-         Remove-ItemProperty -Path '{src}' -Name '{escaped}'"
-    );
     let status = Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -357,9 +428,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("a.tmp"), vec![1u8; 4096]).unwrap();
         fs::write(dir.path().join("b.tmp"), vec![2u8; 2048]).unwrap();
+        let sub = dir.path().join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("c.tmp"), vec![3u8; 1024]).unwrap();
 
         let report = clean_temp_dir(dir.path()).unwrap();
-        assert_eq!(report.removed_files, 2);
-        assert_eq!(report.freed_bytes, 6144);
+        assert_eq!(report.removed_files, 3);
+        assert_eq!(report.freed_bytes, 7168);
+        assert!(!sub.exists());
     }
 }

@@ -309,6 +309,18 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn detect_primary_network_service() -> Option<String> {
+    // 1. Resolve the active default-route interface (e.g. en0/en7) and map it to its macOS service name.
+    if let Some(route_out) = run_stdout("route", &["-n", "get", "default"])
+        && let Some(dev) = route_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("interface:").map(str::trim))
+        && let Some(ports_out) = run_stdout("networksetup", &["-listallhardwareports"])
+        && let Some(service) = map_macos_device_to_service(&ports_out, dev)
+    {
+        return Some(service);
+    }
+
+    // 2. Fallback: first enabled Wi-Fi or Ethernet service.
     let raw = run_stdout("networksetup", &["-listallnetworkservices"])?;
     for line in raw.lines().skip(1) {
         let trimmed = line.trim();
@@ -324,6 +336,21 @@ fn detect_primary_network_service() -> Option<String> {
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('*'))
         .map(ToString::to_string)
+}
+
+fn map_macos_device_to_service(hardware_ports: &str, device: &str) -> Option<String> {
+    let mut current_port: Option<&str> = None;
+    for line in hardware_ports.lines() {
+        let trimmed = line.trim();
+        if let Some(port) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(port.trim());
+        } else if let Some(dev) = trimmed.strip_prefix("Device:")
+            && dev.trim() == device
+        {
+            return current_port.map(ToString::to_string);
+        }
+    }
+    None
 }
 
 fn parse_pmset_power_mode(pmset: &str) -> String {
@@ -506,5 +533,19 @@ Currently in use:
             "networksetup -setdnsservers 'Wi-Fi' 1.1.1.1 8.8.8.8"
         );
         assert!(cmd.requires_elevation);
+
+        let ports = "\
+Hardware Port: USB 10/100/1000 LAN
+Device: en7
+Ethernet Address: aa:bb:cc:dd:ee:ff
+
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 11:22:33:44:55:66
+";
+        assert_eq!(
+            map_macos_device_to_service(ports, "en7").as_deref(),
+            Some("USB 10/100/1000 LAN")
+        );
     }
 }

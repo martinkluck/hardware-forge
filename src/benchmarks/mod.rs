@@ -83,7 +83,7 @@ impl TestKind {
             Self::RamIntegrity => "Integridad y ancho de banda de RAM",
             Self::DiskIo => "Rendimiento secuencial y 4K de Disco",
             Self::NetworkLatency => "Latencia, Jitter, DNS y Bufferbloat",
-            Self::GpuThroughput => "Cómputo Gráfico / Transformaciones 3D",
+            Self::GpuThroughput => "Cómputo Vectorial 3D (CPU FP32)",
             Self::FramePacing => "Estabilidad de Frame Pacing / Temporizador",
         }
     }
@@ -98,7 +98,7 @@ impl TestKind {
                 "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS y Bufferbloat bajo carga"
             }
             Self::GpuThroughput => {
-                "Carga de matrices 4x4 / sombreado vectorial sostenido y consistencia FP32"
+                "Transformaciones matriciales 4x4 FP32 en CPU y estabilidad numérica"
             }
             Self::FramePacing => {
                 "Precisión del reloj del sistema y estabilidad de intervalos de 16.6 ms"
@@ -422,6 +422,45 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Computes the starting offset inside `buf` that is aligned to a 4096-byte boundary.
+fn aligned_offset_4k(buf: &[u8]) -> usize {
+    const ALIGN: usize = 4096;
+    let addr = buf.as_ptr() as usize;
+    (ALIGN - (addr % ALIGN)) % ALIGN
+}
+
+/// Opens `path` for unbuffered direct reads on Windows (`FILE_FLAG_NO_BUFFERING`)
+/// and macOS (`F_NOCACHE`) so sequential/4K reads hit storage instead of the OS RAM
+/// page cache, falling back gracefully if direct I/O is unsupported.
+fn open_direct_read(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path)
+        {
+            return Ok(file);
+        }
+    }
+    let file = OpenOptions::new().read(true).open(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        const F_NOCACHE: i32 = 48;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        // ponytail: 3-line Darwin F_NOCACHE syscall avoids adding `libc` as a direct dependency.
+        unsafe {
+            let _ = fcntl(file.as_raw_fd(), F_NOCACHE, 1);
+        }
+    }
+    Ok(file)
+}
+
 /// Measures sequential write/read throughput and 4 KB random read IOPS on a
 /// temporary file that is guaranteed to be removed when the test completes.
 pub fn run_disk_io<F>(size_mb: usize, cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
@@ -481,18 +520,21 @@ where
     }
     let write_mb_s = size_mb as f64 / write_start.elapsed().as_secs_f64().max(0.001);
 
-    // Sequential read
-    on_progress(55, "Lectura secuencial...");
+    // Sequential read (bypass OS page cache on Windows with FILE_FLAG_NO_BUFFERING
+    // + 4 KB aligned buffer so we measure real SSD/HDD speed instead of RAM cache).
+    on_progress(55, "Lectura secuencial (sin caché SO)...");
     let read_start = Instant::now();
-    let mut read_buf = vec![0u8; 1024 * 1024];
+    let mut raw_read_buf = vec![0u8; 1024 * 1024 + 4096];
+    let read_align_off = aligned_offset_4k(&raw_read_buf);
+    let read_buf = &mut raw_read_buf[read_align_off..read_align_off + 1024 * 1024];
     let read_result = (|| -> std::io::Result<usize> {
-        let mut file = OpenOptions::new().read(true).open(&path)?;
+        let mut file = open_direct_read(&path)?;
         let mut total_read = 0usize;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let n = file.read(&mut read_buf)?;
+            let n = file.read(read_buf)?;
             if n == 0 {
                 break;
             }
@@ -524,13 +566,15 @@ where
         }
     };
 
-    // 4 KB random reads (512 samples)
+    // 4 KB random reads (512 samples, uncached when supported)
     on_progress(80, "Lectura aleatoria 4K (IOPS)...");
     let rand_start = Instant::now();
     let samples = 512u64;
-    let mut small_buf = [0u8; 4096];
+    let mut raw_small_buf = vec![0u8; 4096 + 4096];
+    let small_align_off = aligned_offset_4k(&raw_small_buf);
+    let small_buf = &mut raw_small_buf[small_align_off..small_align_off + 4096];
     let max_offset = ((size_mb.max(1) as u64) * 1024 * 1024).saturating_sub(4096);
-    if let Ok(mut file) = OpenOptions::new().read(true).open(&path) {
+    if let Ok(mut file) = open_direct_read(&path) {
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         for _ in 0..samples {
             if cancel.load(Ordering::Relaxed) {
@@ -543,7 +587,7 @@ where
                 0
             };
             let _ = file.seek(SeekFrom::Start(offset));
-            let _ = file.read_exact(&mut small_buf);
+            let _ = file.read_exact(small_buf);
         }
     }
     let iops = samples as f64 / rand_start.elapsed().as_secs_f64().max(0.001);
@@ -650,22 +694,47 @@ where
         };
     }
 
-    // Measure Bufferbloat: compare idle avg latency vs latency under 4 concurrent TCP handshakes.
-    on_progress(92, "Midiendo Bufferbloat bajo carga concurrente...");
-    let mut loaded_handles = Vec::new();
+    // Measure Bufferbloat: compare idle avg latency vs latency while streaming a short
+    // HTTPS download burst (already-installed reqwest) to genuinely load the connection.
+    on_progress(92, "Midiendo Bufferbloat bajo descarga activa...");
+    let stop_load = Arc::new(AtomicBool::new(false));
+    let stop_load_bg = Arc::clone(&stop_load);
+    let cancel_bg = Arc::clone(cancel);
+    let load_handle = thread::spawn(move || {
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(2500))
+            .build()
+        else {
+            return;
+        };
+        if let Ok(mut resp) = client
+            .get("https://speed.cloudflare.com/__down?bytes=4000000")
+            .send()
+        {
+            let mut sink = [0u8; 32 * 1024];
+            while !stop_load_bg.load(Ordering::Relaxed) && !cancel_bg.load(Ordering::Relaxed) {
+                match resp.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    });
+
+    // Brief ramp-up so the download stream fills the link before probing latency.
+    thread::sleep(Duration::from_millis(120));
+    let mut loaded_samples = Vec::with_capacity(4);
     for _ in 0..4 {
-        let addr = targets[0].1;
-        loaded_handles.push(thread::spawn(move || {
-            let t = Instant::now();
-            TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
-                .ok()
-                .map(|_| t.elapsed().as_secs_f64() * 1000.0)
-        }));
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let t = Instant::now();
+        if TcpStream::connect_timeout(&targets[0].1, Duration::from_millis(1500)).is_ok() {
+            loaded_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
     }
-    let loaded_samples: Vec<f64> = loaded_handles
-        .into_iter()
-        .filter_map(|h| h.join().ok().flatten())
-        .collect();
+    stop_load.store(true, Ordering::Relaxed);
+    let _ = load_handle.join();
 
     let avg_ms = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
     let loaded_avg_ms = if loaded_samples.is_empty() {
@@ -721,7 +790,7 @@ where
                 samples_ms.len()
             ),
             format!(
-                "Prueba de Bufferbloat con 4 conexiones concurrentes: reposo {avg_ms:.1} ms vs carga {loaded_avg_ms:.1} ms (+{bufferbloat_ms:.1} ms)."
+                "Prueba de Bufferbloat bajo descarga activa (HTTPS 4 MB): reposo {avg_ms:.1} ms vs carga {loaded_avg_ms:.1} ms (+{bufferbloat_ms:.1} ms)."
             ),
         ],
         why_verdict,

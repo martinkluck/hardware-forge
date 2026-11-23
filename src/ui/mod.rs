@@ -471,6 +471,7 @@ impl HardwareForgeApp {
             if guard.active_progress.is_some() {
                 return;
             }
+            snapshot_prev_score(&mut guard, kind);
             guard.active_progress = Some(TestProgress {
                 kind,
                 percent: 2,
@@ -514,6 +515,7 @@ impl HardwareForgeApp {
                     break;
                 }
                 if let Ok(mut guard) = bridge.lock() {
+                    snapshot_prev_score(&mut guard, kind);
                     guard.active_progress = Some(TestProgress {
                         kind,
                         percent: 2,
@@ -1129,6 +1131,9 @@ impl HardwareForgeApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
                         this.confirm_kill_pid = None;
+                        if let Ok(mut guard) = this.bridge.lock() {
+                            guard.banner_message = None;
+                        }
                         if tab == ActiveTab::Profiles || tab == ActiveTab::Snapshots {
                             this.request_system_refresh(cx);
                         } else if tab == ActiveTab::Maintenance {
@@ -1560,7 +1565,17 @@ impl HardwareForgeApp {
                             )
                             .child(components::ledger_row(
                                 "GPU / Gráficos",
-                                snap.extras.gpu_summary.clone(),
+                                match &snap.gpu_live {
+                                    Some(g) => format!(
+                                        "{} · {:.0}°C · {}% · {:.1}/{:.1} GB VRAM",
+                                        snap.extras.gpu_summary,
+                                        g.temp_celsius,
+                                        g.usage_percent,
+                                        g.vram_used_mb as f32 / 1024.0,
+                                        g.vram_total_mb as f32 / 1024.0
+                                    ),
+                                    None => snap.extras.gpu_summary.clone(),
+                                },
                             ))
                             .child(components::ledger_row(
                                 "Energía / Batería",
@@ -2911,8 +2926,9 @@ impl HardwareForgeApp {
                             .border_1()
                             .border_color(rgb(theme::ACCENT_CYAN))
                             .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.dead_pixel_stage = Some(0);
+                                this.focus_handle.focus(window);
                                 cx.notify();
                             }))
                             .child(
@@ -3208,36 +3224,53 @@ impl HardwareForgeApp {
                                         ),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let unsupported = rec.current_value.eq_ignore_ascii_case("n/a");
                             div()
                                 .flex_shrink_0()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .child(rec.current_value.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme::TEXT_MUTED))
-                                        .child("->"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if rec.already_optimal {
-                                            rgb(theme::STATUS_PASS)
-                                        } else {
-                                            rgb(theme::ACCENT_CYAN)
-                                        })
-                                        .child(rec.recommended_value.clone()),
-                                )
+                                .when(!unsupported, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(rec.current_value.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("->"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if rec.already_optimal {
+                                                rgb(theme::STATUS_PASS)
+                                            } else {
+                                                rgb(theme::ACCENT_CYAN)
+                                            })
+                                            .child(rec.recommended_value.clone()),
+                                    )
+                                })
+                                .when(unsupported, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(0x141820))
+                                            .border_1()
+                                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("No soportado por este adaptador"),
+                                    )
+                                })
                                 .when(self.config.active_profile == ProfileKind::Custom, |el| {
                                     el.child(
                                         div()
@@ -3262,10 +3295,10 @@ impl HardwareForgeApp {
                                             ),
                                     )
                                 })
-                                .when(rec.already_optimal, |el| {
+                                .when(rec.already_optimal && !unsupported, |el| {
                                     el.child(components::status_pill(HealthStatus::Pass))
-                                }),
-                        ),
+                                })
+                        }),
                 );
             }
         }
@@ -3372,39 +3405,72 @@ impl HardwareForgeApp {
                     )
                     .child(
                         div()
-                            .id("apply-selected-btn")
                             .flex_shrink_0()
-                            .px(px(16.))
-                            .py(px(9.))
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .bg(if selected_count > 0 && !applying {
-                                rgb(theme::ACCENT_CYAN_BG)
-                            } else {
-                                rgb(theme::BG_CONTROL)
-                            })
-                            .border_1()
-                            .border_color(if selected_count > 0 && !applying {
-                                rgb(theme::ACCENT_CYAN)
-                            } else {
-                                rgb(theme::BORDER_HAIRLINE)
-                            })
-                            .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.apply_selected(cx);
-                            }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(if applying {
-                                        "Aplicando...".to_string()
-                                    } else if selected_count > 0 {
-                                        format!("Aplicar {selected_count} cambios (con backup)")
+                                    .id("refresh-profiles-btn")
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_system_refresh(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(if system_loading {
+                                                "Leyendo..."
+                                            } else {
+                                                "Refrescar"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("apply-selected-btn")
+                                    .px(px(16.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if selected_count > 0 && !applying {
+                                        rgb(theme::ACCENT_CYAN_BG)
                                     } else {
-                                        "Todo óptimo".to_string()
-                                    }),
+                                        rgb(theme::BG_CONTROL)
+                                    })
+                                    .border_1()
+                                    .border_color(if selected_count > 0 && !applying {
+                                        rgb(theme::ACCENT_CYAN)
+                                    } else {
+                                        rgb(theme::BORDER_HAIRLINE)
+                                    })
+                                    .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_selected(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(if applying {
+                                                "Aplicando...".to_string()
+                                            } else if selected_count > 0 {
+                                                format!("Aplicar {selected_count} cambios (con backup)")
+                                            } else {
+                                                "Todo óptimo".to_string()
+                                            }),
+                                    ),
                             ),
                     ),
             )
@@ -4148,6 +4214,19 @@ impl HardwareForgeApp {
     }
 }
 
+fn snapshot_prev_score(guard: &mut AsyncBridge, kind: TestKind) {
+    if let Some(entry) = guard.test_results.get(&kind).and_then(|prev| {
+        prev.numeric_score.map(|score| HistoryEntry {
+            recorded_at: chrono::Utc::now(),
+            kind,
+            score,
+            primary_metric: prev.primary_metric.clone(),
+        })
+    }) {
+        guard.previous_scores.insert(kind, entry);
+    }
+}
+
 fn persist_benchmark_result(result: &TestResult) {
     let mut history = BenchmarkHistory::load();
     history.record(result);
@@ -4179,25 +4258,31 @@ impl Render for HardwareForgeApp {
             let colors: [(u32, &str, u32); 5] = [
                 (
                     0x000000,
-                    "Negro (1/5) — clic para siguiente color",
+                    "Negro (1/5) — clic o Espacio para siguiente · Esc para salir",
                     0x94A3B8,
                 ),
                 (
                     0xFFFFFF,
-                    "Blanco (2/5) — clic para siguiente color",
+                    "Blanco (2/5) — clic o Espacio para siguiente · Esc para salir",
                     0x1E293B,
                 ),
-                (0xFF0000, "Rojo (3/5) — clic para siguiente color", 0xFFFFFF),
+                (
+                    0xFF0000,
+                    "Rojo (3/5) — clic o Espacio para siguiente · Esc para salir",
+                    0xFFFFFF,
+                ),
                 (
                     0x00FF00,
-                    "Verde (4/5) — clic para siguiente color",
+                    "Verde (4/5) — clic o Espacio para siguiente · Esc para salir",
                     0x0F172A,
                 ),
-                (0x0000FF, "Azul (5/5) — clic para salir", 0xFFFFFF),
+                (0x0000FF, "Azul (5/5) — clic o Esc para salir", 0xFFFFFF),
             ];
             let (bg_hex, label, fg_hex) = colors[stage % colors.len()];
+            let next_stage = (stage + 1 < colors.len()).then_some(stage + 1);
             return div()
                 .id("dead-pixel-overlay")
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .bg(rgb(bg_hex))
                 .cursor_pointer()
@@ -4206,10 +4291,15 @@ impl Render for HardwareForgeApp {
                 .justify_center()
                 .pb(px(32.))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if stage + 1 >= colors.len() {
-                        this.dead_pixel_stage = None;
-                    } else {
-                        this.dead_pixel_stage = Some(stage + 1);
+                    this.dead_pixel_stage = next_stage;
+                    cx.notify();
+                }))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.dead_pixel_stage = None,
+                        "space" | "right" | "enter" => this.dead_pixel_stage = next_stage,
+                        "left" if stage > 0 => this.dead_pixel_stage = Some(stage - 1),
+                        _ => return,
                     }
                     cx.notify();
                 }))
@@ -4361,6 +4451,11 @@ impl Render for HardwareForgeApp {
                                         el.child(
                                             div()
                                                 .w_full()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.))
                                                 .p(px(12.))
                                                 .rounded(px(6.))
                                                 .bg(if is_err {
@@ -4374,9 +4469,38 @@ impl Render for HardwareForgeApp {
                                                 } else {
                                                     rgb(theme::STATUS_PASS)
                                                 })
-                                                .text_size(px(12.))
-                                                .text_color(rgb(theme::TEXT_PRIMARY))
-                                                .child(msg),
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(12.))
+                                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                                        .child(msg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("dismiss-banner-btn")
+                                                        .flex_shrink_0()
+                                                        .px(px(7.))
+                                                        .py(px(2.))
+                                                        .rounded(px(4.))
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                                        .hover(|s| {
+                                                            s.bg(rgb(theme::BG_CONTROL_HOVER))
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let Ok(mut guard) =
+                                                                this.bridge.lock()
+                                                            {
+                                                                guard.banner_message = None;
+                                                            }
+                                                            cx.notify();
+                                                        }))
+                                                        .child("×"),
+                                                ),
                                         )
                                     })
                                     .child(content),
