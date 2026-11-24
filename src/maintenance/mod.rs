@@ -428,6 +428,358 @@ fn toggle_windows_startup_item(id: &str, enable: bool) -> Result<()> {
     Ok(())
 }
 
+/// One-click system repair & recovery operations inspired by WinUtil Fixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SystemRepairAction {
+    /// Creates an OS-native restore point (`Checkpoint-Computer` on Windows / `tmutil` on macOS).
+    CreateRestorePoint,
+    /// Scans and repairs corrupted Windows system files (`DISM /RestoreHealth` + `sfc /scannow`).
+    DismAndSfc,
+    /// Flushes DNS and resets Winsock + TCP/IP stack (`ipconfig /flushdns` + `netsh`).
+    NetworkReset,
+    /// Resets Windows Update services and clears `SoftwareDistribution\Download` cache.
+    WindowsUpdateReset,
+}
+
+impl SystemRepairAction {
+    /// All repair actions in display order.
+    pub const ALL: [SystemRepairAction; 4] = [
+        Self::CreateRestorePoint,
+        Self::DismAndSfc,
+        Self::NetworkReset,
+        Self::WindowsUpdateReset,
+    ];
+
+    /// Short display title in Spanish.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::CreateRestorePoint => "Crear Punto de Restauración del SO",
+            Self::DismAndSfc => "Integridad de Windows (DISM + SFC)",
+            Self::NetworkReset => "Reset Completo de Pila de Red",
+            Self::WindowsUpdateReset => "Limpieza y Reset de Windows Update",
+        }
+    }
+
+    /// Plain-language explanation of what the repair does.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::CreateRestorePoint => {
+                "Genera un punto de restauración nativo de Windows (o snapshot local Time Machine en macOS) como respaldo extra."
+            }
+            Self::DismAndSfc => {
+                "Ejecuta DISM /RestoreHealth y sfc /scannow para detectar y reparar archivos dañados de Windows (puede demorar varios minutos)."
+            }
+            Self::NetworkReset => {
+                "Limpia caché DNS y reinicia Winsock + pila TCP/IP (resuelve problemas de latencia, VPN o WSL; requiere reiniciar para efecto total)."
+            }
+            Self::WindowsUpdateReset => {
+                "Detiene wuauserv/bits, vacía SoftwareDistribution\\Download (recupera gigabytes de caché) y reinicia Windows Update."
+            }
+        }
+    }
+
+    /// Whether this repair is supported on the current operating system.
+    pub fn supported_on_current_os(self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            true
+        }
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::CreateRestorePoint | Self::NetworkReset)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            false
+        }
+    }
+}
+
+/// Structured output returned after running a [`SystemRepairAction`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemRepairResult {
+    pub action: SystemRepairAction,
+    pub succeeded: bool,
+    pub summary: String,
+    pub output_log: String,
+    pub duration_ms: u128,
+}
+
+/// Returns the auditable Windows PowerShell body executed for `action`.
+pub fn windows_repair_script(action: SystemRepairAction) -> &'static str {
+    match action {
+        SystemRepairAction::CreateRestorePoint => {
+            r#"
+$drive = "$env:SystemDrive\"
+Write-Output "Habilitando Protección del Sistema en $drive..."
+Enable-ComputerRestore -Drive $drive -ErrorAction SilentlyContinue
+# Allow creating a restore point even if one was created in the last 24h (WinUtil pattern).
+$srPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+if (Test-Path $srPath) {
+  Set-ItemProperty -Path $srPath -Name 'SystemRestorePointCreationFrequency' -Type DWord -Value 0 -ErrorAction SilentlyContinue
+}
+$label = "HardwareForge Backup $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+Write-Output "Creando Punto de Restauración: $label..."
+Checkpoint-Computer -Description $label -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
+Write-Output "Punto de Restauración creado correctamente."
+"#
+        }
+        SystemRepairAction::DismAndSfc => {
+            r#"
+Write-Output "=== Paso 1/2: DISM /Online /Cleanup-Image /RestoreHealth ==="
+$global:LASTEXITCODE = 0
+DISM.exe /Online /Cleanup-Image /RestoreHealth
+if ($LASTEXITCODE -ne 0) { throw "DISM devolvió código de salida $LASTEXITCODE" }
+Write-Output ""
+Write-Output "=== Paso 2/2: sfc /scannow ==="
+$global:LASTEXITCODE = 0
+sfc.exe /scannow
+if ($LASTEXITCODE -ne 0) { throw "SFC devolvió código de salida $LASTEXITCODE" }
+Write-Output "Escaneo DISM + SFC completado sin errores críticos."
+"#
+        }
+        SystemRepairAction::NetworkReset => {
+            r#"
+Write-Output "=== 1/3: ipconfig /flushdns ==="
+$global:LASTEXITCODE = 0
+ipconfig.exe /flushdns
+if ($LASTEXITCODE -ne 0) { throw "ipconfig /flushdns falló ($LASTEXITCODE)" }
+Write-Output "=== 2/3: netsh winsock reset ==="
+$global:LASTEXITCODE = 0
+netsh.exe winsock reset
+if ($LASTEXITCODE -ne 0) { throw "netsh winsock reset falló ($LASTEXITCODE)" }
+Write-Output "=== 3/3: netsh int ip reset ==="
+$global:LASTEXITCODE = 0
+netsh.exe int ip reset
+Write-Output "Pila de red restablecida. Se recomienda reiniciar Windows para aplicar cambios completos."
+"#
+        }
+        SystemRepairAction::WindowsUpdateReset => {
+            r#"
+Write-Output "Deteniendo servicios de Windows Update (wuauserv, bits, cryptsvc)..."
+foreach ($svc in @('wuauserv', 'bits', 'cryptsvc')) {
+  Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+}
+$dl = Join-Path $env:SystemRoot 'SoftwareDistribution\Download'
+$freed = 0L
+if (Test-Path $dl) {
+  Get-ChildItem -Path $dl -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    if (-not $_.PSIsContainer) { $freed += $_.Length }
+  }
+  Get-ChildItem -Path $dl -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+}
+$mb = [math]::Round($freed / 1MB, 1)
+Write-Output "Caché limpiada en SoftwareDistribution\Download (~$mb MB liberados)."
+Write-Output "Reiniciando servicios de Windows Update..."
+foreach ($svc in @('cryptsvc', 'bits', 'wuauserv')) {
+  Start-Service -Name $svc -ErrorAction SilentlyContinue
+}
+Write-Output "Servicios de Windows Update reiniciados correctamente."
+"#
+        }
+    }
+}
+
+/// Runs a [`SystemRepairAction`] on the current OS, prompting for admin privileges once.
+pub fn run_system_repair(action: SystemRepairAction) -> SystemRepairResult {
+    let start = std::time::Instant::now();
+    #[cfg(target_os = "windows")]
+    {
+        run_windows_repair(action, start)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_macos_repair(action, start)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        SystemRepairResult {
+            action,
+            succeeded: false,
+            summary: "Operación no soportada en este sistema operativo.".into(),
+            output_log: String::new(),
+            duration_ms: start.elapsed().as_millis(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_repair(action: SystemRepairAction, start: std::time::Instant) -> SystemRepairResult {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let fail = |msg: String| SystemRepairResult {
+        action,
+        succeeded: false,
+        summary: msg.clone(),
+        output_log: msg,
+        duration_ms: start.elapsed().as_millis(),
+    };
+
+    let Ok(mut script_file) = tempfile::Builder::new()
+        .prefix("hardware-forge-repair-")
+        .suffix(".ps1")
+        .tempfile()
+    else {
+        return fail("No se pudo crear el script temporal de reparación.".into());
+    };
+    let Ok(log_tmp) = tempfile::Builder::new()
+        .prefix("hardware-forge-repair-log-")
+        .suffix(".txt")
+        .tempfile()
+    else {
+        return fail("No se pudo crear archivo temporal de salida.".into());
+    };
+    let log_path = log_tmp.into_temp_path();
+    let log_esc = log_path.to_string_lossy().replace('\'', "''");
+    let body = windows_repair_script(action);
+    let full_script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $logPath = '{log_esc}'\n\
+         try {{\n\
+           $out = (& {{\n{body}\n}} *>&1 | Out-String)\n\
+           $out | Set-Content -Path $logPath -Encoding UTF8\n\
+           exit 0\n\
+         }} catch {{\n\
+           $err = ($_ | Out-String)\n\
+           $err | Add-Content -Path $logPath -Encoding UTF8\n\
+           exit 1\n\
+         }}\n"
+    );
+
+    if script_file
+        .write_all(full_script.as_bytes())
+        .and_then(|_| script_file.flush())
+        .is_err()
+    {
+        return fail("No se pudo escribir el script temporal de reparación.".into());
+    }
+    let script_path = script_file.into_temp_path();
+    let script_esc = script_path.to_string_lossy().replace('\'', "''");
+
+    let output = match Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &format!(
+                "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{script_esc}'); exit $p.ExitCode }} catch {{ exit 1223 }}"
+            ),
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => return fail(format!("No se pudo iniciar la reparación elevada: {err}")),
+    };
+
+    if output.status.code() == Some(1223) {
+        return fail("Autorización de administrador (UAC) cancelada por el usuario.".into());
+    }
+
+    let log_text = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_string();
+    let succeeded = output.status.success();
+    let summary = if succeeded {
+        format!("{} completado correctamente.", action.title())
+    } else {
+        let first_err = log_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("El comando devolvió un código de error");
+        format!(
+            "{} finalizó con error: {}",
+            action.title(),
+            first_err.trim()
+        )
+    };
+
+    SystemRepairResult {
+        action,
+        succeeded,
+        summary,
+        output_log: log_text,
+        duration_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_repair(action: SystemRepairAction, start: std::time::Instant) -> SystemRepairResult {
+    use std::process::Command;
+
+    match action {
+        SystemRepairAction::CreateRestorePoint => {
+            match Command::new("tmutil").arg("localsnapshot").output() {
+                Ok(out) if out.status.success() => SystemRepairResult {
+                    action,
+                    succeeded: true,
+                    summary: "Snapshot local de Time Machine creado correctamente.".into(),
+                    output_log: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+                Ok(out) => SystemRepairResult {
+                    action,
+                    succeeded: false,
+                    summary: "tmutil localsnapshot devolvió error.".into(),
+                    output_log: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+                Err(err) => SystemRepairResult {
+                    action,
+                    succeeded: false,
+                    summary: format!("No se pudo ejecutar tmutil: {err}"),
+                    output_log: String::new(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+            }
+        }
+        SystemRepairAction::NetworkReset => {
+            let script = "do shell script \"dscacheutil -flushcache && killall -HUP mDNSResponder\" with administrator privileges";
+            match Command::new("osascript").args(["-e", script]).output() {
+                Ok(out) if out.status.success() => SystemRepairResult {
+                    action,
+                    succeeded: true,
+                    summary: "Caché DNS y mDNSResponder reiniciados en macOS.".into(),
+                    output_log: "dscacheutil -flushcache && killall -HUP mDNSResponder: OK".into(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+                Ok(out) => SystemRepairResult {
+                    action,
+                    succeeded: false,
+                    summary: "Reset de red cancelado o con error.".into(),
+                    output_log: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+                Err(err) => SystemRepairResult {
+                    action,
+                    succeeded: false,
+                    summary: format!("No se pudo solicitar elevación en macOS: {err}"),
+                    output_log: String::new(),
+                    duration_ms: start.elapsed().as_millis(),
+                },
+            }
+        }
+        SystemRepairAction::DismAndSfc | SystemRepairAction::WindowsUpdateReset => {
+            SystemRepairResult {
+                action,
+                succeeded: false,
+                summary: "Esta herramienta de reparación es exclusiva de Windows.".into(),
+                output_log: String::new(),
+                duration_ms: start.elapsed().as_millis(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +820,26 @@ mod tests {
         assert_eq!(report.removed_files, 3);
         assert_eq!(report.freed_bytes, 7168);
         assert!(!sub.exists());
+    }
+
+    #[test]
+    fn system_repair_scripts_cover_all_actions_and_check_exit_codes() {
+        let rp = windows_repair_script(SystemRepairAction::CreateRestorePoint);
+        assert!(rp.contains("Checkpoint-Computer"));
+        assert!(rp.contains("Enable-ComputerRestore"));
+
+        let dism = windows_repair_script(SystemRepairAction::DismAndSfc);
+        assert!(dism.contains("DISM.exe /Online /Cleanup-Image /RestoreHealth"));
+        assert!(dism.contains("sfc.exe /scannow"));
+        assert!(dism.contains("$LASTEXITCODE"));
+
+        let net = windows_repair_script(SystemRepairAction::NetworkReset);
+        assert!(net.contains("ipconfig.exe /flushdns"));
+        assert!(net.contains("netsh.exe winsock reset"));
+        assert!(net.contains("netsh.exe int ip reset"));
+
+        let wu = windows_repair_script(SystemRepairAction::WindowsUpdateReset);
+        assert!(wu.contains("wuauserv"));
+        assert!(wu.contains("SoftwareDistribution\\Download"));
     }
 }

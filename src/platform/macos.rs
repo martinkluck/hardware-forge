@@ -74,6 +74,15 @@ impl SystemAdapter for MacOsAdapter {
             foreground_priority,
             usb_selective_suspend: "n/a".to_string(),
             gpu_hardware_scheduling: "n/a".to_string(),
+            mouse_acceleration: "n/a".to_string(),
+            delivery_optimization: "n/a".to_string(),
+            background_apps: "n/a".to_string(),
+            windows_telemetry: "n/a".to_string(),
+            hibernation: "n/a".to_string(),
+            long_paths_enabled: "n/a".to_string(),
+            end_task_on_taskbar: "n/a".to_string(),
+            bing_start_search: "n/a".to_string(),
+            multiplane_overlay: "n/a".to_string(),
         })
     }
 
@@ -338,7 +347,17 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 requires_elevation: false,
             }
         }
-        SettingKey::UsbSelectiveSuspend | SettingKey::GpuHardwareScheduling => PlannedCommand {
+        SettingKey::UsbSelectiveSuspend
+        | SettingKey::GpuHardwareScheduling
+        | SettingKey::MouseAcceleration
+        | SettingKey::DeliveryOptimization
+        | SettingKey::BackgroundApps
+        | SettingKey::WindowsTelemetry
+        | SettingKey::Hibernation
+        | SettingKey::LongPathsEnabled
+        | SettingKey::EndTaskOnTaskbar
+        | SettingKey::BingStartSearch
+        | SettingKey::MultiplaneOverlay => PlannedCommand {
             key: change.key,
             description: "Ajuste exclusivo de Windows (sin cambios en macOS)".to_string(),
             command_preview: "true".to_string(),

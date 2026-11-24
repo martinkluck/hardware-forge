@@ -118,6 +118,15 @@ impl SystemAdapter for E2eSystemAdapter {
                 SettingKey::ForegroundPriority => st.foreground_priority = val,
                 SettingKey::UsbSelectiveSuspend => st.usb_selective_suspend = val,
                 SettingKey::GpuHardwareScheduling => st.gpu_hardware_scheduling = val,
+                SettingKey::MouseAcceleration => st.mouse_acceleration = val,
+                SettingKey::DeliveryOptimization => st.delivery_optimization = val,
+                SettingKey::BackgroundApps => st.background_apps = val,
+                SettingKey::WindowsTelemetry => st.windows_telemetry = val,
+                SettingKey::Hibernation => st.hibernation = val,
+                SettingKey::LongPathsEnabled => st.long_paths_enabled = val,
+                SettingKey::EndTaskOnTaskbar => st.end_task_on_taskbar = val,
+                SettingKey::BingStartSearch => st.bing_start_search = val,
+                SettingKey::MultiplaneOverlay => st.multiplane_overlay = val,
             }
         }
         Ok(ExecutionReport {
@@ -142,6 +151,15 @@ fn baseline_state() -> SystemSettingsState {
         foreground_priority: "balanced".into(),
         usb_selective_suspend: "enabled".into(),
         gpu_hardware_scheduling: "disabled".into(),
+        mouse_acceleration: "enabled".into(),
+        delivery_optimization: "enabled".into(),
+        background_apps: "enabled".into(),
+        windows_telemetry: "enabled".into(),
+        hibernation: "enabled".into(),
+        long_paths_enabled: "disabled".into(),
+        end_task_on_taskbar: "disabled".into(),
+        bing_start_search: "enabled".into(),
+        multiplane_overlay: "enabled".into(),
     }
 }
 
@@ -152,20 +170,37 @@ fn e2e_profile_apply_snapshot_rollback_and_cancel_cleanup() {
     let dir = TempDir::new().unwrap();
     let optimizer = Optimizer::with_dir(dir.path().to_path_buf());
 
-    // 1. Evaluate Gamer profile -> apply -> verify all 9 settings mutated and persisted snapshot.
+    // 1. Evaluate Gamer profile -> apply -> verify all 16 pending settings mutated and persisted snapshot.
     let recs = evaluate_profile(ProfileKind::Gamer, &initial);
     let changes: Vec<_> = recs
         .iter()
         .filter(|r| !r.already_optimal)
         .map(|r| r.to_change(&initial.primary_network_service))
         .collect();
-    assert_eq!(changes.len(), 9);
+    assert_eq!(changes.len(), 16);
 
     let (snap, report) = optimizer
         .apply_changes(&adapter, ProfileKind::Gamer, &initial, &changes)
         .unwrap();
     assert!(report.succeeded);
-    assert_eq!(report.applied_count, 9);
+    assert_eq!(report.applied_count, 16);
+
+    // Verify backward compatibility with legacy v0.5.0 SystemSettingsState JSON (missing v0.6.0 fields).
+    let legacy_json = r#"{
+        "platform": "Windows",
+        "primary_network_service": "Ethernet 2",
+        "power_mode": "balanced",
+        "ac_sleep_minutes": 15,
+        "dns_servers": "system",
+        "network_power_saving": "enabled",
+        "network_low_latency": "default",
+        "game_mode": "disabled",
+        "foreground_priority": "balanced"
+    }"#;
+    let legacy: SystemSettingsState = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.mouse_acceleration, "n/a");
+    assert_eq!(legacy.hibernation, "n/a");
+    assert_eq!(legacy.long_paths_enabled, "n/a");
 
     let after = adapter.read_system_state().unwrap();
     let post_recs = evaluate_profile(ProfileKind::Gamer, &after);

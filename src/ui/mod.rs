@@ -31,7 +31,9 @@ use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
 use crate::hardware::smart::{self, DiskSmartReport};
 use crate::hardware::{self, HardwareSnapshot, SensorBackend, TelemetryCollector};
-use crate::maintenance::{self, StartupItem, TempCacheTarget};
+use crate::maintenance::{
+    self, StartupItem, SystemRepairAction, SystemRepairResult, TempCacheTarget,
+};
 use crate::optimizer::{ConfigSnapshot, Optimizer};
 use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSettingsState};
 use crate::profiles::{self, CustomProfileSettings, ProfileKind, Recommendation};
@@ -125,6 +127,8 @@ struct AsyncBridge {
     startup_items: Vec<StartupItem>,
     temp_caches: Vec<TempCacheTarget>,
     maintenance_loading: bool,
+    repair_running: Option<SystemRepairAction>,
+    last_repair_result: Option<SystemRepairResult>,
     update_status: Option<String>,
     available_update: Option<UpdateInfo>,
     updater_busy: bool,
@@ -304,6 +308,7 @@ impl HardwareForgeApp {
                             || g.sensor_backend_busy
                             || g.updater_busy
                             || g.maintenance_loading
+                            || g.repair_running.is_some()
                     })
                     .unwrap_or(false);
                 let interval = if fast {
@@ -932,6 +937,40 @@ impl HardwareForgeApp {
         cx.notify();
     }
 
+    pub(super) fn run_system_repair(&mut self, action: SystemRepairAction, cx: &mut Context<Self>) {
+        let bridge = self.bridge.clone();
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.repair_running.is_some() {
+                return;
+            }
+            guard.repair_running = Some(action);
+            guard.banner_message = Some((
+                format!(
+                    "Ejecutando '{}'... (aceptá el diálogo de administrador si aparece).",
+                    action.title()
+                ),
+                false,
+            ));
+        }
+        thread::spawn(move || {
+            let result = maintenance::run_system_repair(action);
+            let refreshed_caches = if action == SystemRepairAction::WindowsUpdateReset {
+                Some(maintenance::scan_temp_caches())
+            } else {
+                None
+            };
+            if let Ok(mut guard) = bridge.lock() {
+                guard.repair_running = None;
+                if let Some(caches) = refreshed_caches {
+                    guard.temp_caches = caches;
+                }
+                guard.banner_message = Some((result.summary.clone(), !result.succeeded));
+                guard.last_repair_result = Some(result);
+            }
+        });
+        cx.notify();
+    }
+
     fn cancel_tests(&mut self, cx: &mut Context<Self>) {
         self.cancel_flag.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.bridge.lock() {
@@ -1531,10 +1570,23 @@ impl Render for HardwareForgeApp {
                 )
                 .into_any_element(),
             ActiveTab::Profiles => self
-                .render_profiles(&b.system_state, b.system_loading, b.applying_changes, cx)
+                .render_profiles(
+                    &b.system_state,
+                    b.system_loading,
+                    b.applying_changes,
+                    b.repair_running,
+                    cx,
+                )
                 .into_any_element(),
             ActiveTab::Maintenance => self
-                .render_maintenance(&b.startup_items, &b.temp_caches, b.maintenance_loading, cx)
+                .render_maintenance(
+                    &b.startup_items,
+                    &b.temp_caches,
+                    b.maintenance_loading,
+                    b.repair_running,
+                    &b.last_repair_result,
+                    cx,
+                )
                 .into_any_element(),
             ActiveTab::Snapshots => self
                 .render_snapshots(&b.system_state, &b.snapshots, cx)

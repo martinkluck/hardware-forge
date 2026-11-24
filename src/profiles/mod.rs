@@ -44,6 +44,24 @@ pub struct CustomProfileSettings {
     pub usb_selective_suspend: String,
     #[serde(default = "default_enabled")]
     pub gpu_hardware_scheduling: String,
+    #[serde(default = "default_disabled")]
+    pub mouse_acceleration: String,
+    #[serde(default = "default_disabled")]
+    pub delivery_optimization: String,
+    #[serde(default = "default_disabled")]
+    pub background_apps: String,
+    #[serde(default = "default_disabled")]
+    pub windows_telemetry: String,
+    #[serde(default = "default_disabled")]
+    pub hibernation: String,
+    #[serde(default = "default_enabled")]
+    pub long_paths_enabled: String,
+    #[serde(default = "default_enabled")]
+    pub end_task_on_taskbar: String,
+    #[serde(default = "default_disabled")]
+    pub bing_start_search: String,
+    #[serde(default = "default_enabled")]
+    pub multiplane_overlay: String,
 }
 
 impl Default for CustomProfileSettings {
@@ -58,8 +76,25 @@ impl Default for CustomProfileSettings {
             foreground_priority: "balanced".into(),
             usb_selective_suspend: "disabled".into(),
             gpu_hardware_scheduling: "enabled".into(),
+            mouse_acceleration: "disabled".into(),
+            delivery_optimization: "disabled".into(),
+            background_apps: "disabled".into(),
+            windows_telemetry: "disabled".into(),
+            hibernation: "disabled".into(),
+            long_paths_enabled: "enabled".into(),
+            end_task_on_taskbar: "enabled".into(),
+            bing_start_search: "disabled".into(),
+            multiplane_overlay: "enabled".into(),
         }
     }
+}
+
+fn toggle_enabled(v: &mut String) {
+    *v = if v == "enabled" {
+        "disabled".into()
+    } else {
+        "enabled".into()
+    };
 }
 
 impl CustomProfileSettings {
@@ -80,20 +115,11 @@ impl CustomProfileSettings {
             );
         }
         parse_valid_dns_ips(&self.dns_servers)?;
-        if !ALLOWED_TOGGLE.contains(&self.network_power_saving.as_str()) {
-            bail!(
-                "network_power_saving inválido: '{}'",
-                self.network_power_saving
-            );
-        }
         if !ALLOWED_LATENCY.contains(&self.network_low_latency.as_str()) {
             bail!(
                 "network_low_latency inválido: '{}'",
                 self.network_low_latency
             );
-        }
-        if !ALLOWED_TOGGLE.contains(&self.game_mode.as_str()) {
-            bail!("game_mode inválido: '{}'", self.game_mode);
         }
         if !ALLOWED_PRIO.contains(&self.foreground_priority.as_str()) {
             bail!(
@@ -101,17 +127,24 @@ impl CustomProfileSettings {
                 self.foreground_priority
             );
         }
-        if !ALLOWED_TOGGLE.contains(&self.usb_selective_suspend.as_str()) {
-            bail!(
-                "usb_selective_suspend inválido: '{}'",
-                self.usb_selective_suspend
-            );
-        }
-        if !ALLOWED_TOGGLE.contains(&self.gpu_hardware_scheduling.as_str()) {
-            bail!(
-                "gpu_hardware_scheduling inválido: '{}'",
-                self.gpu_hardware_scheduling
-            );
+        for (name, val) in [
+            ("network_power_saving", &self.network_power_saving),
+            ("game_mode", &self.game_mode),
+            ("usb_selective_suspend", &self.usb_selective_suspend),
+            ("gpu_hardware_scheduling", &self.gpu_hardware_scheduling),
+            ("mouse_acceleration", &self.mouse_acceleration),
+            ("delivery_optimization", &self.delivery_optimization),
+            ("background_apps", &self.background_apps),
+            ("windows_telemetry", &self.windows_telemetry),
+            ("hibernation", &self.hibernation),
+            ("long_paths_enabled", &self.long_paths_enabled),
+            ("end_task_on_taskbar", &self.end_task_on_taskbar),
+            ("bing_start_search", &self.bing_start_search),
+            ("multiplane_overlay", &self.multiplane_overlay),
+        ] {
+            if !ALLOWED_TOGGLE.contains(&val.as_str()) {
+                bail!("{name} inválido: '{val}'");
+            }
         }
         Ok(())
     }
@@ -145,25 +178,11 @@ impl CustomProfileSettings {
                 }
                 .into();
             }
-            SettingKey::NetworkPowerSaving => {
-                self.network_power_saving = if self.network_power_saving == "disabled" {
-                    "enabled".into()
-                } else {
-                    "disabled".into()
-                };
-            }
             SettingKey::NetworkLowLatency => {
                 self.network_low_latency = if self.network_low_latency == "optimized" {
                     "default".into()
                 } else {
                     "optimized".into()
-                };
-            }
-            SettingKey::GameMode => {
-                self.game_mode = if self.game_mode == "enabled" {
-                    "disabled".into()
-                } else {
-                    "enabled".into()
                 };
             }
             SettingKey::ForegroundPriority => {
@@ -173,20 +192,19 @@ impl CustomProfileSettings {
                     "foreground".into()
                 };
             }
-            SettingKey::UsbSelectiveSuspend => {
-                self.usb_selective_suspend = if self.usb_selective_suspend == "disabled" {
-                    "enabled".into()
-                } else {
-                    "disabled".into()
-                };
-            }
-            SettingKey::GpuHardwareScheduling => {
-                self.gpu_hardware_scheduling = if self.gpu_hardware_scheduling == "enabled" {
-                    "disabled".into()
-                } else {
-                    "enabled".into()
-                };
-            }
+            SettingKey::NetworkPowerSaving => toggle_enabled(&mut self.network_power_saving),
+            SettingKey::GameMode => toggle_enabled(&mut self.game_mode),
+            SettingKey::UsbSelectiveSuspend => toggle_enabled(&mut self.usb_selective_suspend),
+            SettingKey::GpuHardwareScheduling => toggle_enabled(&mut self.gpu_hardware_scheduling),
+            SettingKey::MouseAcceleration => toggle_enabled(&mut self.mouse_acceleration),
+            SettingKey::DeliveryOptimization => toggle_enabled(&mut self.delivery_optimization),
+            SettingKey::BackgroundApps => toggle_enabled(&mut self.background_apps),
+            SettingKey::WindowsTelemetry => toggle_enabled(&mut self.windows_telemetry),
+            SettingKey::Hibernation => toggle_enabled(&mut self.hibernation),
+            SettingKey::LongPathsEnabled => toggle_enabled(&mut self.long_paths_enabled),
+            SettingKey::EndTaskOnTaskbar => toggle_enabled(&mut self.end_task_on_taskbar),
+            SettingKey::BingStartSearch => toggle_enabled(&mut self.bing_start_search),
+            SettingKey::MultiplaneOverlay => toggle_enabled(&mut self.multiplane_overlay),
         }
     }
 }
@@ -304,13 +322,13 @@ pub fn evaluate_profile_with_custom(
     current: &SystemSettingsState,
 ) -> Vec<Recommendation> {
     let sleep_str = custom.ac_sleep_minutes.to_string();
-    let specs: [(SettingKey, &str, ImpactLevel, &str); 9] = match profile {
+    let specs: [(SettingKey, &str, ImpactLevel, &str); 18] = match profile {
         ProfileKind::Custom => [
             (
                 SettingKey::PowerMode,
                 &custom.power_mode,
                 ImpactLevel::High,
-                "Valor personalizado de plan de energía (clic en el botón Editar para ciclar).",
+                "Valor personalizado de plan de energía (clic en Editar para ciclar).",
             ),
             (
                 SettingKey::AcSleepMinutes,
@@ -360,25 +378,79 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Medium,
                 "Programación de GPU acelerada por hardware (HAGS en Windows).",
             ),
+            (
+                SettingKey::MouseAcceleration,
+                &custom.mouse_acceleration,
+                ImpactLevel::Medium,
+                "Control de aceleración de puntero (Enhance Pointer Precision).",
+            ),
+            (
+                SettingKey::DeliveryOptimization,
+                &custom.delivery_optimization,
+                ImpactLevel::Medium,
+                "Subida P2P de actualizaciones de Windows Update (Delivery Optimization).",
+            ),
+            (
+                SettingKey::BackgroundApps,
+                &custom.background_apps,
+                ImpactLevel::Medium,
+                "Permiso de ejecución en segundo plano para apps Microsoft Store/UWP.",
+            ),
+            (
+                SettingKey::WindowsTelemetry,
+                &custom.windows_telemetry,
+                ImpactLevel::Medium,
+                "Nivel de telemetría de diagnóstico de Windows (AllowTelemetry + DiagTrack).",
+            ),
+            (
+                SettingKey::Hibernation,
+                &custom.hibernation,
+                ImpactLevel::Low,
+                "Hibernación en PC de escritorio (libera hiberfil.sys y reduce escrituras SSD).",
+            ),
+            (
+                SettingKey::LongPathsEnabled,
+                &custom.long_paths_enabled,
+                ImpactLevel::Low,
+                "Soporte Win32 para rutas >260 caracteres (Git, Node, Cargo).",
+            ),
+            (
+                SettingKey::EndTaskOnTaskbar,
+                &custom.end_task_on_taskbar,
+                ImpactLevel::Low,
+                "Opción 'Finalizar tarea' en clic derecho de la barra de tareas (Win11).",
+            ),
+            (
+                SettingKey::BingStartSearch,
+                &custom.bing_start_search,
+                ImpactLevel::Low,
+                "Resultados web de Bing en la búsqueda del Menú Inicio.",
+            ),
+            (
+                SettingKey::MultiplaneOverlay,
+                &custom.multiplane_overlay,
+                ImpactLevel::Low,
+                "DWM Multiplane Overlay (desactivar solo si tenés flicker/stutter en GPU).",
+            ),
         ],
         ProfileKind::LightOffice => [
             (
                 SettingKey::PowerMode,
                 "balanced",
                 ImpactLevel::High,
-                "Mantiene eficiencia energética y ventiladores silenciosos sin sacrificar fluidez en Word y navegador.",
+                "Mantiene eficiencia energética y ventiladores silenciosos sin sacrificar fluidez.",
             ),
             (
                 SettingKey::AcSleepMinutes,
                 "15",
                 ImpactLevel::Low,
-                "Suspende pantalla tras 15 min de inactividad en AC para ahorrar energía y prolongar vida útil.",
+                "Suspende pantalla tras 15 min de inactividad en AC para ahorrar energía.",
             ),
             (
                 SettingKey::DnsServers,
                 "1.1.1.1, 8.8.8.8",
                 ImpactLevel::Medium,
-                "Acelera apertura de páginas web y servicios en la nube frente al DNS por defecto del ISP.",
+                "Acelera apertura de páginas web y servicios en la nube frente al DNS del ISP.",
             ),
             (
                 SettingKey::NetworkPowerSaving,
@@ -416,6 +488,60 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Low,
                 "Descarga el scheduler gráfico a la GPU dedicada cuando está soportado.",
             ),
+            (
+                SettingKey::MouseAcceleration,
+                "enabled",
+                ImpactLevel::Low,
+                "Conserva la curva estándar de puntero cómoda para touchpad y escritorio.",
+            ),
+            (
+                SettingKey::DeliveryOptimization,
+                "disabled",
+                ImpactLevel::Medium,
+                "Evita que Windows Update consuma subida de internet compartiendo updates P2P.",
+            ),
+            (
+                SettingKey::BackgroundApps,
+                "enabled",
+                ImpactLevel::Low,
+                "Permite sincronización habitual de correo, calendario y notificaciones.",
+            ),
+            (
+                SettingKey::WindowsTelemetry,
+                "disabled",
+                ImpactLevel::Medium,
+                "Reduce tráfico y procesos de telemetría en segundo plano de forma reversible.",
+            ),
+            (
+                SettingKey::Hibernation,
+                "enabled",
+                ImpactLevel::Low,
+                "Conserva hibernación disponible si usás suspensión profunda en oficina.",
+            ),
+            (
+                SettingKey::LongPathsEnabled,
+                "disabled",
+                ImpactLevel::Low,
+                "Mantiene el comportamiento Win32 estándar.",
+            ),
+            (
+                SettingKey::EndTaskOnTaskbar,
+                "disabled",
+                ImpactLevel::Low,
+                "Mantiene el menú contextual minimalista en la barra de tareas.",
+            ),
+            (
+                SettingKey::BingStartSearch,
+                "disabled",
+                ImpactLevel::Low,
+                "Hace instantánea la búsqueda de apps locales en el Menú Inicio sin lag web.",
+            ),
+            (
+                SettingKey::MultiplaneOverlay,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene composición DWM acelerada por hardware (valor estándar de Windows).",
+            ),
         ],
         ProfileKind::HeavyOffice => [
             (
@@ -434,13 +560,13 @@ pub fn evaluate_profile_with_custom(
                 SettingKey::DnsServers,
                 "1.1.1.1, 8.8.8.8",
                 ImpactLevel::Medium,
-                "Reduce latencia al trabajar con planillas en la nube, SharePoint y correo corporativo.",
+                "Reduce latencia al trabajar con planillas en la nube, SharePoint y correo.",
             ),
             (
                 SettingKey::NetworkPowerSaving,
                 "disabled",
                 ImpactLevel::Medium,
-                "Desactiva micro-cortes de ahorro energético en la placa de red durante transferencias sostenidas.",
+                "Desactiva micro-cortes de ahorro energético en red durante transferencias sostenidas.",
             ),
             (
                 SettingKey::NetworkLowLatency,
@@ -458,13 +584,13 @@ pub fn evaluate_profile_with_custom(
                 SettingKey::ForegroundPriority,
                 "foreground",
                 ImpactLevel::High,
-                "Asigna prioridad de planificación a la ventana activa (Excel/Word) para respuesta inmediata.",
+                "Asigna prioridad de planificación a la ventana activa (Excel/Word).",
             ),
             (
                 SettingKey::UsbSelectiveSuspend,
                 "disabled",
                 ImpactLevel::Low,
-                "Evita cortes en hubs USB, docks y periféricos durante sesiones de oficina pesadas.",
+                "Evita cortes en hubs USB, docks y periféricos durante sesiones pesadas.",
             ),
             (
                 SettingKey::GpuHardwareScheduling,
@@ -472,19 +598,73 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Low,
                 "Mantiene aceleración de interfaz y gráficos pesados gestionada por la GPU.",
             ),
+            (
+                SettingKey::MouseAcceleration,
+                "enabled",
+                ImpactLevel::Low,
+                "Conserva la curva de puntero habitual de oficina.",
+            ),
+            (
+                SettingKey::DeliveryOptimization,
+                "disabled",
+                ImpactLevel::Medium,
+                "Evita saturación de subida P2P durante videollamadas y sincronización en la nube.",
+            ),
+            (
+                SettingKey::BackgroundApps,
+                "disabled",
+                ImpactLevel::Medium,
+                "Libera RAM y CPU impidiendo que apps UWP inactivas corran en segundo plano.",
+            ),
+            (
+                SettingKey::WindowsTelemetry,
+                "disabled",
+                ImpactLevel::Medium,
+                "Reduce overhead de CPU/disco de telemetría (DiagTrack) en segundo plano.",
+            ),
+            (
+                SettingKey::Hibernation,
+                "disabled",
+                ImpactLevel::Low,
+                "En PC de escritorio libera ~40% de RAM en C: (hiberfil.sys) y ahorra desgaste SSD.",
+            ),
+            (
+                SettingKey::LongPathsEnabled,
+                "disabled",
+                ImpactLevel::Low,
+                "Mantiene compatibilidad Win32 estándar.",
+            ),
+            (
+                SettingKey::EndTaskOnTaskbar,
+                "enabled",
+                ImpactLevel::Low,
+                "Permite cerrar apps colgadas directo desde clic derecho en la barra de tareas.",
+            ),
+            (
+                SettingKey::BingStartSearch,
+                "disabled",
+                ImpactLevel::Low,
+                "Acelera la búsqueda del Menú Inicio evitando consultas externas a Bing.",
+            ),
+            (
+                SettingKey::MultiplaneOverlay,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene composición DWM acelerada por hardware (valor estándar de Windows).",
+            ),
         ],
         ProfileKind::Developer => [
             (
                 SettingKey::PowerMode,
                 "high_performance",
                 ImpactLevel::High,
-                "Mantiene frecuencia sostenida en compilaciones (Cargo/Node/Docker) y suites de tests.",
+                "Activa Alto/Máximo Rendimiento para sostener relojes en builds (Cargo/Node/Docker).",
             ),
             (
                 SettingKey::AcSleepMinutes,
                 "0",
                 ImpactLevel::Medium,
-                "Evita que el equipo se suspenda en corriente durante builds largos, contenedores o servidores locales.",
+                "Evita que el equipo se suspenda en corriente durante builds largos o contenedores.",
             ),
             (
                 SettingKey::DnsServers,
@@ -508,19 +688,19 @@ pub fn evaluate_profile_with_custom(
                 SettingKey::GameMode,
                 "disabled",
                 ImpactLevel::High,
-                "No restringe procesos en segundo plano para que Docker, watchers, compiladores y DBs corran a plena capacidad.",
+                "No restringe procesos en segundo plano para Docker, watchers, compiladores y DBs.",
             ),
             (
                 SettingKey::ForegroundPriority,
                 "balanced",
                 ImpactLevel::High,
-                "Reparte CPU equitativamente entre el IDE en primer plano y los builds/servicios en segundo plano.",
+                "Reparte CPU equitativamente entre el IDE al frente y los builds en segundo plano.",
             ),
             (
                 SettingKey::UsbSelectiveSuspend,
                 "disabled",
                 ImpactLevel::Medium,
-                "Evita desconexiones en dispositivos USB de depuración (Android/ESP32/docks/teclados).",
+                "Evita desconexiones en dispositivos USB de depuración (Android/ESP32/docks).",
             ),
             (
                 SettingKey::GpuHardwareScheduling,
@@ -528,13 +708,67 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Low,
                 "Mantiene HAGS activo para aceleración fluida del IDE y emuladores.",
             ),
+            (
+                SettingKey::MouseAcceleration,
+                "disabled",
+                ImpactLevel::Low,
+                "Puntero 1:1 consistente entre monitores múltiples de alta resolución.",
+            ),
+            (
+                SettingKey::DeliveryOptimization,
+                "disabled",
+                ImpactLevel::Medium,
+                "Evita tráfico P2P inesperado compitiendo con pulls de Docker/Git y videollamadas.",
+            ),
+            (
+                SettingKey::BackgroundApps,
+                "disabled",
+                ImpactLevel::Medium,
+                "Reserva RAM para IDEs, WSL y contenedores evitando apps UWP ociosas.",
+            ),
+            (
+                SettingKey::WindowsTelemetry,
+                "disabled",
+                ImpactLevel::Medium,
+                "Reduce ruido de CPU/red en segundo plano (AllowTelemetry=0 + DiagTrack).",
+            ),
+            (
+                SettingKey::Hibernation,
+                "disabled",
+                ImpactLevel::Medium,
+                "En PC de escritorio libera gigabytes en C: (hiberfil.sys) y reduce desgaste NVMe.",
+            ),
+            (
+                SettingKey::LongPathsEnabled,
+                "enabled",
+                ImpactLevel::High,
+                "Habilita rutas >260 caracteres en Windows (evita fallos en node_modules, Cargo y Git).",
+            ),
+            (
+                SettingKey::EndTaskOnTaskbar,
+                "enabled",
+                ImpactLevel::Medium,
+                "Agrega 'Finalizar tarea' en clic derecho de la barra de tareas (Win11).",
+            ),
+            (
+                SettingKey::BingStartSearch,
+                "disabled",
+                ImpactLevel::Low,
+                "Búsqueda instantánea de herramientas locales en Inicio sin sugerencias web.",
+            ),
+            (
+                SettingKey::MultiplaneOverlay,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene composición DWM acelerada por hardware (valor estándar de Windows).",
+            ),
         ],
         ProfileKind::Gamer => [
             (
                 SettingKey::PowerMode,
                 "high_performance",
                 ImpactLevel::High,
-                "Mantiene relojes de CPU estables y elimina estados de bajo consumo que generan micro-stutter.",
+                "Activa Máximo/Alto Rendimiento para relojes estables y cero micro-stutter.",
             ),
             (
                 SettingKey::AcSleepMinutes,
@@ -564,25 +798,79 @@ pub fn evaluate_profile_with_custom(
                 SettingKey::GameMode,
                 "enabled",
                 ImpactLevel::High,
-                "Activa el modo de rendimiento interactivo evitando pausas de procesos en segundo plano.",
+                "Activa Game Mode para reducir interferencias en segundo plano al jugar.",
             ),
             (
                 SettingKey::ForegroundPriority,
                 "foreground",
                 ImpactLevel::High,
-                "Prioriza el proceso activo en primer plano para estabilizar frametimes p99.",
+                "Prioriza el juego en primer plano para estabilizar frametimes p99.",
             ),
             (
                 SettingKey::UsbSelectiveSuspend,
                 "disabled",
                 ImpactLevel::High,
-                "Evita micro-cortes de energía en mouse 1000 Hz+, teclados gaming y auriculares/DAC USB.",
+                "Evita micro-cortes en mouse 1000 Hz+, teclados gaming y DAC/auriculares USB.",
             ),
             (
                 SettingKey::GpuHardwareScheduling,
                 "enabled",
                 ImpactLevel::Medium,
-                "Reduce latencia de cola de cuadros delegando el scheduling directamente a la GPU (HAGS).",
+                "Reduce latencia de cola de cuadros delegando el scheduling directo a la GPU (HAGS).",
+            ),
+            (
+                SettingKey::MouseAcceleration,
+                "disabled",
+                ImpactLevel::High,
+                "Desactiva Enhance Pointer Precision para puntería 1:1 real sin aceleración.",
+            ),
+            (
+                SettingKey::DeliveryOptimization,
+                "disabled",
+                ImpactLevel::High,
+                "Bloquea subidas P2P de Windows Update para eliminar picos de ping in-game.",
+            ),
+            (
+                SettingKey::BackgroundApps,
+                "disabled",
+                ImpactLevel::High,
+                "Detiene apps Microsoft Store/UWP en segundo plano para liberar RAM y ciclos CPU.",
+            ),
+            (
+                SettingKey::WindowsTelemetry,
+                "disabled",
+                ImpactLevel::Medium,
+                "Desactiva telemetría DiagTrack para evitar actividad de disco/CPU durante partidas.",
+            ),
+            (
+                SettingKey::Hibernation,
+                "disabled",
+                ImpactLevel::Low,
+                "En PC de escritorio libera ~40% de RAM en C: (hiberfil.sys) y reduce escrituras SSD.",
+            ),
+            (
+                SettingKey::LongPathsEnabled,
+                "disabled",
+                ImpactLevel::Low,
+                "Mantiene el valor Win32 estándar (no requerido para juegos).",
+            ),
+            (
+                SettingKey::EndTaskOnTaskbar,
+                "enabled",
+                ImpactLevel::Low,
+                "Permite cerrar un juego colgado con clic derecho desde la barra de tareas.",
+            ),
+            (
+                SettingKey::BingStartSearch,
+                "disabled",
+                ImpactLevel::Low,
+                "Evita tráfico y lag web al abrir el Menú Inicio.",
+            ),
+            (
+                SettingKey::MultiplaneOverlay,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene MPO estándar (podés desactivarlo en Perfil Personalizado si notás flicker).",
             ),
         ],
     };
@@ -629,6 +917,15 @@ mod tests {
             foreground_priority: "balanced".into(),
             usb_selective_suspend: "enabled".into(),
             gpu_hardware_scheduling: "disabled".into(),
+            mouse_acceleration: "enabled".into(),
+            delivery_optimization: "enabled".into(),
+            background_apps: "enabled".into(),
+            windows_telemetry: "enabled".into(),
+            hibernation: "enabled".into(),
+            long_paths_enabled: "disabled".into(),
+            end_task_on_taskbar: "disabled".into(),
+            bing_start_search: "enabled".into(),
+            multiplane_overlay: "enabled".into(),
         }
     }
 
@@ -636,8 +933,21 @@ mod tests {
     fn gamer_profile_flags_all_latency_and_power_upgrades() {
         let state = sample_balanced_state();
         let recs = evaluate_profile(ProfileKind::Gamer, &state);
-        assert_eq!(recs.len(), 9);
-        assert!(recs.iter().all(|r| !r.already_optimal));
+        assert_eq!(recs.len(), 18);
+        // LongPathsEnabled (disabled) and MultiplaneOverlay (enabled) already match baseline.
+        let pending: Vec<_> = recs.iter().filter(|r| !r.already_optimal).collect();
+        assert_eq!(pending.len(), 16);
+        assert!(
+            pending
+                .iter()
+                .any(|r| r.key == SettingKey::MouseAcceleration)
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|r| r.key == SettingKey::DeliveryOptimization)
+        );
+        assert!(pending.iter().any(|r| r.key == SettingKey::BackgroundApps));
     }
 
     #[test]
@@ -649,16 +959,25 @@ mod tests {
             .iter()
             .find(|r| r.key == SettingKey::ForegroundPriority)
             .unwrap();
+        let long_paths = recs
+            .iter()
+            .find(|r| r.key == SettingKey::LongPathsEnabled)
+            .unwrap();
         assert_eq!(game_mode.recommended_value, "disabled");
         assert!(game_mode.already_optimal);
         assert_eq!(fg_prio.recommended_value, "balanced");
         assert!(fg_prio.already_optimal);
+        assert_eq!(long_paths.recommended_value, "enabled");
+        assert!(!long_paths.already_optimal);
     }
 
     #[test]
     fn light_office_marks_matching_settings_as_optimal() {
         let mut state = sample_balanced_state();
         state.gpu_hardware_scheduling = "enabled".into();
+        state.delivery_optimization = "disabled".into();
+        state.windows_telemetry = "disabled".into();
+        state.bing_start_search = "disabled".into();
         let recs = evaluate_profile(ProfileKind::LightOffice, &state);
         let pending: Vec<_> = recs.iter().filter(|r| !r.already_optimal).collect();
         // Only DNS differs from Light Office defaults.

@@ -2,6 +2,7 @@
 
 use super::{HardwareForgeApp, components, theme};
 use crate::hardware::HealthStatus;
+use crate::maintenance::SystemRepairAction;
 use crate::platform::SystemSettingsState;
 use crate::profiles::ProfileKind;
 use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
@@ -86,6 +87,7 @@ impl HardwareForgeApp {
         system_state: &Option<SystemSettingsState>,
         system_loading: bool,
         applying: bool,
+        repair_running: Option<SystemRepairAction>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // 2x2 grid so all 4 profiles have generous room and never clip on any DPI.
@@ -475,6 +477,39 @@ impl HardwareForgeApp {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("create-os-restore-point-btn")
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_system_repair(
+                                            SystemRepairAction::CreateRestorePoint,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(
+                                                if repair_running
+                                                    == Some(SystemRepairAction::CreateRestorePoint)
+                                                {
+                                                    "Creando respaldo..."
+                                                } else {
+                                                    "Punto de Restauración"
+                                                },
+                                            ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .id("refresh-profiles-btn")

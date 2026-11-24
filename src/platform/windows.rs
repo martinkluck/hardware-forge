@@ -43,6 +43,26 @@ struct WinStateJson {
     priority: Option<u32>,
     #[serde(default)]
     hags: Option<u32>,
+    #[serde(default)]
+    mouse_speed: String,
+    #[serde(default)]
+    do_mode: Option<u32>,
+    #[serde(default)]
+    bg_disabled: Option<u32>,
+    #[serde(default)]
+    telemetry: Option<u32>,
+    #[serde(default)]
+    has_battery: bool,
+    #[serde(default)]
+    hibernate_enabled: Option<u32>,
+    #[serde(default)]
+    long_paths: Option<u32>,
+    #[serde(default)]
+    end_task: Option<u32>,
+    #[serde(default)]
+    bing_disabled: Option<u32>,
+    #[serde(default)]
+    mpo_mode: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,7 +156,24 @@ $intMod = if ($imProp) {{ "$($imProp.RegistryValue -join ',')" }} else {{ '' }}
 $gm = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled
 $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation
 $hags = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name 'HwSchMode' -ErrorAction SilentlyContinue).HwSchMode
-@{{ iface = "$iface"; dns = "$dns"; eee = "$eee"; int_mod = "$intMod"; game_mode = $gm; priority = $pr; hags = $hags }} | ConvertTo-Json -Compress
+$ms = (Get-ItemProperty -Path 'HKCU:\Control Panel\Mouse' -Name 'MouseSpeed' -ErrorAction SilentlyContinue).MouseSpeed
+$doMode = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' -Name 'DODownloadMode' -ErrorAction SilentlyContinue).DODownloadMode
+$bgDis = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -ErrorAction SilentlyContinue).GlobalUserDisabled
+$tel = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' -Name 'AllowTelemetry' -ErrorAction SilentlyContinue).AllowTelemetry
+$hasBatt = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+$hib = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name 'HibernateEnabled' -ErrorAction SilentlyContinue).HibernateEnabled
+$lp = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -ErrorAction SilentlyContinue).LongPathsEnabled
+$et = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings' -Name 'TaskbarEndTask' -ErrorAction SilentlyContinue).TaskbarEndTask
+$bing = (Get-ItemProperty -Path 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' -Name 'DisableSearchBoxSuggestions' -ErrorAction SilentlyContinue).DisableSearchBoxSuggestions
+$mpo = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' -Name 'OverlayTestMode' -ErrorAction SilentlyContinue).OverlayTestMode
+@{{
+  iface = "$iface"; dns = "$dns"; eee = "$eee"; int_mod = "$intMod";
+  game_mode = $gm; priority = $pr; hags = $hags;
+  mouse_speed = if ($null -ne $ms) {{ "$ms" }} else {{ '' }};
+  do_mode = $doMode; bg_disabled = $bgDis; telemetry = $tel;
+  has_battery = $hasBatt; hibernate_enabled = $hib;
+  long_paths = $lp; end_task = $et; bing_disabled = $bing; mpo_mode = $mpo
+}} | ConvertTo-Json -Compress
 "#
         );
 
@@ -163,6 +200,54 @@ $hags = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Graphics
             Some(_) => "disabled".to_string(),
             None => "n/a".to_string(),
         };
+        let mouse_acceleration = if parsed.mouse_speed.trim() == "0" {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        let delivery_optimization = if parsed.do_mode == Some(0) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        let background_apps = if parsed.bg_disabled == Some(1) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        let windows_telemetry = if parsed.telemetry == Some(0) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        // Never disable hibernation on laptops (battery present) — expose as `n/a`.
+        let hibernation = if parsed.has_battery {
+            "n/a".to_string()
+        } else if parsed.hibernate_enabled == Some(0) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        let long_paths_enabled = if parsed.long_paths == Some(1) {
+            "enabled".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        let end_task_on_taskbar = if parsed.end_task == Some(1) {
+            "enabled".to_string()
+        } else {
+            "disabled".to_string()
+        };
+        let bing_start_search = if parsed.bing_disabled == Some(1) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
+        let multiplane_overlay = if parsed.mpo_mode == Some(5) {
+            "disabled".to_string()
+        } else {
+            "enabled".to_string()
+        };
 
         Ok(SystemSettingsState {
             platform: PlatformKind::Windows,
@@ -176,6 +261,15 @@ $hags = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Graphics
             foreground_priority,
             usb_selective_suspend,
             gpu_hardware_scheduling,
+            mouse_acceleration,
+            delivery_optimization,
+            background_apps,
+            windows_telemetry,
+            hibernation,
+            long_paths_enabled,
+            end_task_on_taskbar,
+            bing_start_search,
+            multiplane_overlay,
         })
     }
 
@@ -422,19 +516,22 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
     let iface = ps_escape(&change.network_service);
     match change.key {
         SettingKey::PowerMode => {
-            let guid = match change.target_value.as_str() {
-                "low_power" => SCHEME_POWER_SAVER,
-                "high_performance" => SCHEME_HIGH_PERFORMANCE,
-                _ => SCHEME_BALANCED,
+            let cmd = match change.target_value.as_str() {
+                "low_power" => format!(
+                    "powercfg /setactive {SCHEME_POWER_SAVER} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_POWER_SAVER} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
+                ),
+                "high_performance" => format!(
+                    // Desktop PCs (no battery) activate/duplicate Ultimate Performance; laptops use High Performance.
+                    "$guid = if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) {{ '{SCHEME_HIGH_PERFORMANCE}' }} else {{ '{SCHEME_ULTIMATE_PERFORMANCE}' }}; powercfg /setactive $guid ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme $guid | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} else {{ powercfg /setactive {SCHEME_HIGH_PERFORMANCE} }} }}"
+                ),
+                _ => format!(
+                    "powercfg /setactive {SCHEME_BALANCED} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_BALANCED} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
+                ),
             };
-            // On Windows 11 Modern Standby laptops, High Performance / Power Saver may not
-            // exist yet; fall back to duplicating the built-in scheme GUID if /setactive fails.
             PlannedCommand {
                 key: change.key,
                 description: format!("Activar plan de energía '{}'", change.target_value),
-                command_preview: format!(
-                    "powercfg /setactive {guid} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {guid} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
-                ),
+                command_preview: cmd,
                 requires_elevation: true,
             }
         }
@@ -574,6 +671,135 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 command_preview: format!(
                     "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'HwSchMode' -Type DWord -Value {val}"
                 ),
+                requires_elevation: true,
+            }
+        }
+        SettingKey::MouseAcceleration => {
+            let (speed, t1, t2) = if change.target_value == "disabled" {
+                (0, 0, 0)
+            } else {
+                (1, 6, 10)
+            };
+            // Updates HKCU registry and applies live via Win32 SPI_SETMOUSE so it takes effect immediately.
+            PlannedCommand {
+                key: change.key,
+                description: format!("Aceleración del mouse -> {}", change.target_value),
+                command_preview: format!(
+                    "Set-ItemProperty -Path 'HKCU:\\Control Panel\\Mouse' -Name 'MouseSpeed' -Value '{speed}'; Set-ItemProperty -Path 'HKCU:\\Control Panel\\Mouse' -Name 'MouseThreshold1' -Value '{t1}'; Set-ItemProperty -Path 'HKCU:\\Control Panel\\Mouse' -Name 'MouseThreshold2' -Value '{t2}'; Add-Type -Namespace HFMouse -Name Native -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SystemParametersInfo(uint a, uint b, int[] p, uint f);' -ErrorAction SilentlyContinue; [HFMouse.Native]::SystemParametersInfo(4, 0, @({t1},{t2},{speed}), 3) | Out-Null"
+                ),
+                requires_elevation: false,
+            }
+        }
+        SettingKey::DeliveryOptimization => {
+            let cmd = if change.target_value == "disabled" {
+                "if (-not (Test-Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization')) { New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization' -Force | Out-Null }; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization' -Name 'DODownloadMode' -Type DWord -Value 0".to_string()
+            } else {
+                "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization' -Name 'DODownloadMode' -ErrorAction SilentlyContinue".to_string()
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Delivery Optimization P2P -> {}", change.target_value),
+                command_preview: cmd,
+                requires_elevation: true,
+            }
+        }
+        SettingKey::BackgroundApps => {
+            let (disabled_val, toggle_val) = if change.target_value == "disabled" {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Apps en segundo plano -> {}", change.target_value),
+                command_preview: format!(
+                    "if (-not (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications')) {{ New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications' -Force | Out-Null }}; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications' -Name 'GlobalUserDisabled' -Type DWord -Value {disabled_val}; if (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Search') {{ Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Search' -Name 'BackgroundAppGlobalToggle' -Type DWord -Value {toggle_val} -ErrorAction SilentlyContinue }}"
+                ),
+                requires_elevation: false,
+            }
+        }
+        SettingKey::WindowsTelemetry => {
+            let cmd = if change.target_value == "disabled" {
+                "if (-not (Test-Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection')) { New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection' -Force | Out-Null }; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection' -Name 'AllowTelemetry' -Type DWord -Value 0; Stop-Service -Name 'DiagTrack' -ErrorAction SilentlyContinue; Set-Service -Name 'DiagTrack' -StartupType Disabled -ErrorAction SilentlyContinue".to_string()
+            } else {
+                "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection' -Name 'AllowTelemetry' -ErrorAction SilentlyContinue; Set-Service -Name 'DiagTrack' -StartupType Automatic -ErrorAction SilentlyContinue; Start-Service -Name 'DiagTrack' -ErrorAction SilentlyContinue".to_string()
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Telemetría de Windows -> {}", change.target_value),
+                command_preview: cmd,
+                requires_elevation: true,
+            }
+        }
+        SettingKey::Hibernation => {
+            let arg = if change.target_value == "disabled" {
+                "off"
+            } else {
+                "on"
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Hibernación de Windows -> {arg}"),
+                command_preview: format!("powercfg /h {arg}"),
+                requires_elevation: true,
+            }
+        }
+        SettingKey::LongPathsEnabled => {
+            let val = if change.target_value == "enabled" {
+                1
+            } else {
+                0
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Rutas largas Win32 (>260 chars) -> {}", change.target_value),
+                command_preview: format!(
+                    "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' -Name 'LongPathsEnabled' -Type DWord -Value {val}"
+                ),
+                requires_elevation: true,
+            }
+        }
+        SettingKey::EndTaskOnTaskbar => {
+            let val = if change.target_value == "enabled" {
+                1
+            } else {
+                0
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!(
+                    "Finalizar tarea en barra de tareas -> {}",
+                    change.target_value
+                ),
+                command_preview: format!(
+                    "if (-not (Test-Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\TaskbarDeveloperSettings')) {{ New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\TaskbarDeveloperSettings' -Force | Out-Null }}; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\TaskbarDeveloperSettings' -Name 'TaskbarEndTask' -Type DWord -Value {val}"
+                ),
+                requires_elevation: false,
+            }
+        }
+        SettingKey::BingStartSearch => {
+            let cmd = if change.target_value == "disabled" {
+                "if (-not (Test-Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer')) { New-Item -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Force | Out-Null }; Set-ItemProperty -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Name 'DisableSearchBoxSuggestions' -Type DWord -Value 1".to_string()
+            } else {
+                "Remove-ItemProperty -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Name 'DisableSearchBoxSuggestions' -ErrorAction SilentlyContinue".to_string()
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Búsqueda Bing en Menú Inicio -> {}", change.target_value),
+                command_preview: cmd,
+                requires_elevation: false,
+            }
+        }
+        SettingKey::MultiplaneOverlay => {
+            let cmd = if change.target_value == "disabled" {
+                "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Name 'OverlayTestMode' -Type DWord -Value 5".to_string()
+            } else {
+                "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\Dwm' -Name 'OverlayTestMode' -ErrorAction SilentlyContinue".to_string()
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("DWM Multiplane Overlay (MPO) -> {}", change.target_value),
+                command_preview: cmd,
                 requires_elevation: true,
             }
         }
@@ -807,5 +1033,59 @@ mod tests {
             network_service: "Ethernet 2".into(),
         });
         assert!(pm.requires_elevation);
+        assert!(pm.command_preview.contains(SCHEME_ULTIMATE_PERFORMANCE));
+    }
+
+    #[test]
+    fn builds_reversible_winutil_tweaks_with_correct_elevation_scope() {
+        let mk = |key: SettingKey, target: &str| {
+            command_for_change(&SettingChange {
+                key,
+                previous_value: "enabled".into(),
+                target_value: target.into(),
+                network_service: "Ethernet 2".into(),
+            })
+        };
+
+        // User-scoped HKCU tweaks must NOT require elevation.
+        let mouse = mk(SettingKey::MouseAcceleration, "disabled");
+        assert!(!mouse.requires_elevation);
+        assert!(mouse.command_preview.contains("SystemParametersInfo"));
+
+        let bg = mk(SettingKey::BackgroundApps, "disabled");
+        assert!(!bg.requires_elevation);
+        assert!(bg.command_preview.contains("GlobalUserDisabled"));
+
+        let end_task = mk(SettingKey::EndTaskOnTaskbar, "enabled");
+        assert!(!end_task.requires_elevation);
+        assert!(end_task.command_preview.contains("TaskbarEndTask"));
+
+        let bing = mk(SettingKey::BingStartSearch, "disabled");
+        assert!(!bing.requires_elevation);
+        assert!(bing.command_preview.contains("DisableSearchBoxSuggestions"));
+
+        // Machine-scoped HKLM / powercfg tweaks must require elevation.
+        let do_p2p = mk(SettingKey::DeliveryOptimization, "disabled");
+        assert!(do_p2p.requires_elevation);
+        assert!(do_p2p.command_preview.contains("DODownloadMode"));
+
+        let tel = mk(SettingKey::WindowsTelemetry, "disabled");
+        assert!(tel.requires_elevation);
+        assert!(tel.command_preview.contains("DiagTrack"));
+
+        let hib = mk(SettingKey::Hibernation, "disabled");
+        assert!(hib.requires_elevation);
+        assert_eq!(hib.command_preview, "powercfg /h off");
+
+        let lp = mk(SettingKey::LongPathsEnabled, "enabled");
+        assert!(lp.requires_elevation);
+        assert!(lp.command_preview.contains("LongPathsEnabled"));
+
+        let mpo_off = mk(SettingKey::MultiplaneOverlay, "disabled");
+        assert!(mpo_off.requires_elevation);
+        assert!(mpo_off.command_preview.contains("OverlayTestMode"));
+
+        let mpo_on = mk(SettingKey::MultiplaneOverlay, "enabled");
+        assert!(mpo_on.command_preview.contains("Remove-ItemProperty"));
     }
 }

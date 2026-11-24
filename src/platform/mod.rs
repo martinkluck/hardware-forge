@@ -78,7 +78,7 @@ impl PlatformKind {
 /// Identifies a tunable OS setting managed by HardwareForge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SettingKey {
-    /// Active OS power scheme / power mode (e.g., Balanced, High Performance, Low Power).
+    /// Active OS power scheme / power mode (e.g., Balanced, High/Ultimate Performance, Low Power).
     PowerMode,
     /// Display & system sleep policy while plugged into AC power (minutes, 0 = never).
     AcSleepMinutes,
@@ -96,17 +96,70 @@ pub enum SettingKey {
     UsbSelectiveSuspend,
     /// Windows Hardware-Accelerated GPU Scheduling (HAGS).
     GpuHardwareScheduling,
+    /// Mouse acceleration ("Enhance Pointer Precision" on Windows).
+    MouseAcceleration,
+    /// Windows Update Delivery Optimization P2P bandwidth sharing.
+    DeliveryOptimization,
+    /// Windows Store / UWP apps allowed to run in the background.
+    BackgroundApps,
+    /// Windows diagnostic telemetry (`AllowTelemetry` + `DiagTrack`).
+    WindowsTelemetry,
+    /// Windows Hibernation (`hiberfil.sys`) on Desktop PCs (automatically `n/a` on laptops).
+    Hibernation,
+    /// Windows Win32 Long Paths (>260 characters) for dev toolchains and deep repos.
+    LongPathsEnabled,
+    /// Windows 11 "End Task" right-click shortcut on the taskbar.
+    EndTaskOnTaskbar,
+    /// Bing web search suggestions inside the Windows Start menu.
+    BingStartSearch,
+    /// Windows DWM Multiplane Overlay (MPO) — toggleable for GPU flicker/stutter troubleshooting.
+    MultiplaneOverlay,
 }
 
 impl SettingKey {
+    /// All managed setting keys in canonical order (used for manual baseline snapshots).
+    pub const ALL: [SettingKey; 18] = [
+        Self::PowerMode,
+        Self::AcSleepMinutes,
+        Self::DnsServers,
+        Self::NetworkPowerSaving,
+        Self::NetworkLowLatency,
+        Self::GameMode,
+        Self::ForegroundPriority,
+        Self::UsbSelectiveSuspend,
+        Self::GpuHardwareScheduling,
+        Self::MouseAcceleration,
+        Self::DeliveryOptimization,
+        Self::BackgroundApps,
+        Self::WindowsTelemetry,
+        Self::Hibernation,
+        Self::LongPathsEnabled,
+        Self::EndTaskOnTaskbar,
+        Self::BingStartSearch,
+        Self::MultiplaneOverlay,
+    ];
+
     /// High-level category used to group recommendations in the UI.
     pub fn category(self) -> &'static str {
         match self {
-            Self::PowerMode | Self::AcSleepMinutes | Self::UsbSelectiveSuspend => "Energía",
-            Self::DnsServers | Self::NetworkPowerSaving | Self::NetworkLowLatency => "Red",
-            Self::GameMode | Self::ForegroundPriority | Self::GpuHardwareScheduling => {
-                "Sistema y GPU"
-            }
+            Self::PowerMode
+            | Self::AcSleepMinutes
+            | Self::UsbSelectiveSuspend
+            | Self::Hibernation => "Energía",
+            Self::DnsServers
+            | Self::NetworkPowerSaving
+            | Self::NetworkLowLatency
+            | Self::DeliveryOptimization => "Red",
+            Self::GameMode
+            | Self::ForegroundPriority
+            | Self::GpuHardwareScheduling
+            | Self::MultiplaneOverlay
+            | Self::MouseAcceleration => "Sistema y GPU",
+            Self::BackgroundApps
+            | Self::WindowsTelemetry
+            | Self::LongPathsEnabled
+            | Self::EndTaskOnTaskbar
+            | Self::BingStartSearch => "Windows / Privacidad",
         }
     }
 
@@ -122,6 +175,15 @@ impl SettingKey {
             Self::ForegroundPriority => "Prioridad de aplicaciones en primer plano",
             Self::UsbSelectiveSuspend => "Suspensión selectiva de puertos USB (AC)",
             Self::GpuHardwareScheduling => "Programación de GPU acelerada por hardware (HAGS)",
+            Self::MouseAcceleration => "Aceleración del mouse (Enhance Pointer Precision)",
+            Self::DeliveryOptimization => "Windows Update P2P (Delivery Optimization)",
+            Self::BackgroundApps => "Apps en segundo plano (Microsoft Store/UWP)",
+            Self::WindowsTelemetry => "Telemetría de diagnóstico de Windows",
+            Self::Hibernation => "Hibernación en PC de escritorio (hiberfil.sys)",
+            Self::LongPathsEnabled => "Rutas largas de archivos (>260 caracteres)",
+            Self::EndTaskOnTaskbar => "Finalizar tarea con clic derecho en barra",
+            Self::BingStartSearch => "Búsqueda web de Bing en Menú Inicio",
+            Self::MultiplaneOverlay => "Multiplane Overlay de GPU (DWM MPO)",
         }
     }
 }
@@ -156,6 +218,33 @@ pub struct SystemSettingsState {
     /// Hardware-Accelerated GPU Scheduling (`enabled` / `disabled` / `n/a`).
     #[serde(default = "default_na")]
     pub gpu_hardware_scheduling: String,
+    /// Mouse acceleration (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub mouse_acceleration: String,
+    /// Windows Update Delivery Optimization P2P (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub delivery_optimization: String,
+    /// Store/UWP background apps (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub background_apps: String,
+    /// Windows Telemetry (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub windows_telemetry: String,
+    /// Windows Desktop Hibernation (`enabled` / `disabled` / `n/a` on laptops/macOS).
+    #[serde(default = "default_na")]
+    pub hibernation: String,
+    /// Win32 Long Paths >260 chars (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub long_paths_enabled: String,
+    /// Windows 11 End Task on taskbar right-click (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub end_task_on_taskbar: String,
+    /// Bing web search in Start menu (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub bing_start_search: String,
+    /// DWM Multiplane Overlay (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub multiplane_overlay: String,
 }
 
 impl SystemSettingsState {
@@ -171,6 +260,15 @@ impl SystemSettingsState {
             SettingKey::ForegroundPriority => self.foreground_priority.clone(),
             SettingKey::UsbSelectiveSuspend => self.usb_selective_suspend.clone(),
             SettingKey::GpuHardwareScheduling => self.gpu_hardware_scheduling.clone(),
+            SettingKey::MouseAcceleration => self.mouse_acceleration.clone(),
+            SettingKey::DeliveryOptimization => self.delivery_optimization.clone(),
+            SettingKey::BackgroundApps => self.background_apps.clone(),
+            SettingKey::WindowsTelemetry => self.windows_telemetry.clone(),
+            SettingKey::Hibernation => self.hibernation.clone(),
+            SettingKey::LongPathsEnabled => self.long_paths_enabled.clone(),
+            SettingKey::EndTaskOnTaskbar => self.end_task_on_taskbar.clone(),
+            SettingKey::BingStartSearch => self.bing_start_search.clone(),
+            SettingKey::MultiplaneOverlay => self.multiplane_overlay.clone(),
         }
     }
 
@@ -382,6 +480,25 @@ pub mod fake {
                         }
                         SettingKey::GpuHardwareScheduling => {
                             state.gpu_hardware_scheduling = value.to_string()
+                        }
+                        SettingKey::MouseAcceleration => {
+                            state.mouse_acceleration = value.to_string()
+                        }
+                        SettingKey::DeliveryOptimization => {
+                            state.delivery_optimization = value.to_string()
+                        }
+                        SettingKey::BackgroundApps => state.background_apps = value.to_string(),
+                        SettingKey::WindowsTelemetry => state.windows_telemetry = value.to_string(),
+                        SettingKey::Hibernation => state.hibernation = value.to_string(),
+                        SettingKey::LongPathsEnabled => {
+                            state.long_paths_enabled = value.to_string()
+                        }
+                        SettingKey::EndTaskOnTaskbar => {
+                            state.end_task_on_taskbar = value.to_string()
+                        }
+                        SettingKey::BingStartSearch => state.bing_start_search = value.to_string(),
+                        SettingKey::MultiplaneOverlay => {
+                            state.multiplane_overlay = value.to_string()
                         }
                     }
                 }

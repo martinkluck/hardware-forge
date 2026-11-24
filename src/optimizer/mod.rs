@@ -137,17 +137,7 @@ impl Optimizer {
 
         let now = Utc::now();
         let id = format!("{}-manual", now.format("%Y%m%d-%H%M%S-%3f"));
-        let all_keys = vec![
-            SettingKey::PowerMode,
-            SettingKey::AcSleepMinutes,
-            SettingKey::DnsServers,
-            SettingKey::NetworkPowerSaving,
-            SettingKey::NetworkLowLatency,
-            SettingKey::GameMode,
-            SettingKey::ForegroundPriority,
-            SettingKey::UsbSelectiveSuspend,
-            SettingKey::GpuHardwareScheduling,
-        ];
+        let all_keys = SettingKey::ALL.to_vec();
         let snapshot = ConfigSnapshot {
             id: id.clone(),
             created_at: now,
@@ -223,6 +213,15 @@ mod tests {
             foreground_priority: "balanced".into(),
             usb_selective_suspend: "enabled".into(),
             gpu_hardware_scheduling: "disabled".into(),
+            mouse_acceleration: "enabled".into(),
+            delivery_optimization: "enabled".into(),
+            background_apps: "enabled".into(),
+            windows_telemetry: "enabled".into(),
+            hibernation: "enabled".into(),
+            long_paths_enabled: "disabled".into(),
+            end_task_on_taskbar: "disabled".into(),
+            bing_start_search: "enabled".into(),
+            multiplane_overlay: "enabled".into(),
         };
 
         let adapter = FakeSystemAdapter::new(initial.clone());
