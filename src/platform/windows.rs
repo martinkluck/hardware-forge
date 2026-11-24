@@ -23,6 +23,8 @@ const SCHEME_BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const SCHEME_HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 const SCHEME_ULTIMATE_PERFORMANCE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
 const SCHEME_POWER_SAVER: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+const SUBGROUP_USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
+const SETTING_USB_SELECTIVE_SUSPEND: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
 
 #[derive(Debug, Default, Deserialize)]
 struct WinStateJson {
@@ -38,6 +40,8 @@ struct WinStateJson {
     game_mode: Option<u32>,
     #[serde(default)]
     priority: Option<u32>,
+    #[serde(default)]
+    hags: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,13 +49,19 @@ struct WinExtrasJson {
     #[serde(default)]
     gpu: String,
     #[serde(default)]
-    disk: String,
+    disk_count: u32,
+    #[serde(default)]
+    disk_bad: String,
     #[serde(default)]
     battery: String,
     #[serde(default)]
-    ram: String,
+    ram_count: u32,
     #[serde(default)]
-    link_speed: String,
+    ram_mhz: u32,
+    #[serde(default)]
+    net_name: String,
+    #[serde(default)]
+    net_speed: String,
 }
 
 /// Shared PowerShell snippet selecting the primary physical active adapter
@@ -90,6 +100,22 @@ impl SystemAdapter for WindowsAdapter {
         .unwrap_or_default();
         let ac_sleep_minutes = resolve_windows_ac_sleep_minutes(&standby_out, &video_out);
 
+        let usb_out = run_stdout(
+            "powercfg",
+            &[
+                "/query",
+                "SCHEME_CURRENT",
+                SUBGROUP_USB,
+                SETTING_USB_SELECTIVE_SUSPEND,
+            ],
+        )
+        .unwrap_or_default();
+        let usb_selective_suspend = match parse_powercfg_ac_raw(&usb_out) {
+            Some(0) => "disabled".to_string(),
+            Some(_) => "enabled".to_string(),
+            None => "n/a".to_string(),
+        };
+
         // Single consolidated PowerShell call returning JSON (avoids multiple cold-start overheads).
         let ps_script = format!(
             r#"{PS_SELECT_PRIMARY_ADAPTER}
@@ -108,7 +134,8 @@ $imProp = Get-NetAdapterAdvancedProperty -Name $iface -RegistryKeyword '*Interru
 $intMod = if ($imProp) {{ "$($imProp.RegistryValue -join ',')" }} else {{ '' }}
 $gm = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled
 $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation
-@{{ iface = "$iface"; dns = "$dns"; eee = "$eee"; int_mod = "$intMod"; game_mode = $gm; priority = $pr }} | ConvertTo-Json -Compress
+$hags = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name 'HwSchMode' -ErrorAction SilentlyContinue).HwSchMode
+@{{ iface = "$iface"; dns = "$dns"; eee = "$eee"; int_mod = "$intMod"; game_mode = $gm; priority = $pr; hags = $hags }} | ConvertTo-Json -Compress
 "#
         );
 
@@ -130,6 +157,11 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
         } else {
             "balanced".to_string()
         };
+        let gpu_hardware_scheduling = match parsed.hags {
+            Some(2) => "enabled".to_string(),
+            Some(_) => "disabled".to_string(),
+            None => "n/a".to_string(),
+        };
 
         Ok(SystemSettingsState {
             platform: PlatformKind::Windows,
@@ -141,6 +173,8 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
             network_low_latency,
             game_mode,
             foreground_priority,
+            usb_selective_suspend,
+            gpu_hardware_scheduling,
         })
     }
 
@@ -149,31 +183,25 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
             r#"{PS_SELECT_PRIMARY_ADAPTER}
 $gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name)
 $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
-$diskSummary = ''
-if ($disks.Count -gt 0) {{
-  $bad = @($disks | Where-Object {{ $_.HealthStatus -ne 'Healthy' }})
-  if ($bad.Count -gt 0) {{
-    $names = ($bad | ForEach-Object {{ "$($_.FriendlyName): $($_.HealthStatus)" }}) -join ', '
-    $diskSummary = "SMART Alerta ($names)"
-  }} else {{
-    $diskSummary = "SMART Healthy ($($disks.Count) discos)"
-  }}
-}}
+$bad = @($disks | Where-Object {{ $_.HealthStatus -ne 'Healthy' }})
+$diskBad = ($bad | ForEach-Object {{ "$($_.FriendlyName): $($_.HealthStatus)" }}) -join ', '
 $batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
 $ramSticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
-$ramSummary = ''
+$ramMhz = 0
 if ($ramSticks.Count -gt 0) {{
   $spd = $ramSticks[0].ConfiguredClockSpeed
   if (-not $spd) {{ $spd = $ramSticks[0].Speed }}
-  if ($spd) {{ $ramSummary = "$($ramSticks.Count) módulos · $spd MHz" }}
+  if ($spd) {{ $ramMhz = [int]$spd }}
 }}
-$link = if ($net) {{ "$($net.Name) · $($net.LinkSpeed)" }} else {{ '' }}
 @{{
   gpu = if ($gpu) {{ "$gpu" }} else {{ '' }}
-  disk = "$diskSummary"
+  disk_count = $disks.Count
+  disk_bad = "$diskBad"
   battery = if ($batt) {{ "$batt%" }} else {{ '' }}
-  ram = "$ramSummary"
-  link_speed = "$link"
+  ram_count = $ramSticks.Count
+  ram_mhz = $ramMhz
+  net_name = if ($net) {{ "$($net.Name)" }} else {{ '' }}
+  net_speed = if ($net) {{ "$($net.LinkSpeed)" }} else {{ '' }}
 }} | ConvertTo-Json -Compress
 "#
         );
@@ -182,12 +210,38 @@ $link = if ($net) {{ "$($net.Name) · $($net.LinkSpeed)" }} else {{ '' }}
             .and_then(|raw| serde_json::from_str(raw.trim()).ok())
             .unwrap_or_default();
 
+        let disk_health_summary = if !parsed.disk_bad.trim().is_empty() {
+            format!("SMART Alerta ({})", parsed.disk_bad.trim())
+        } else if parsed.disk_count > 0 {
+            format!("SMART Healthy ({} discos)", parsed.disk_count)
+        } else {
+            "Salud de disco no reportada".to_string()
+        };
+
+        let ram_details = if parsed.ram_count > 0 && parsed.ram_mhz > 0 {
+            format!("{} módulos · {} MHz", parsed.ram_count, parsed.ram_mhz)
+        } else if parsed.ram_mhz > 0 {
+            format!("{} MHz", parsed.ram_mhz)
+        } else {
+            "DDR RAM".to_string()
+        };
+
+        let link_speed_summary = if !parsed.net_name.trim().is_empty() {
+            if !parsed.net_speed.trim().is_empty() {
+                format!("{} · {}", parsed.net_name.trim(), parsed.net_speed.trim())
+            } else {
+                parsed.net_name.trim().to_string()
+            }
+        } else {
+            "Adaptador de red activo".to_string()
+        };
+
         HardwareExtras {
             gpu_summary: non_empty_or(parsed.gpu, "Adaptador de pantalla Windows"),
             battery_summary: non_empty_or(parsed.battery, "Desktop / Alimentación AC"),
-            disk_health_summary: non_empty_or(parsed.disk, "Salud de disco no reportada"),
-            ram_details: non_empty_or(parsed.ram, "DDR RAM"),
-            link_speed_summary: non_empty_or(parsed.link_speed, "Adaptador de red activo"),
+            disk_health_summary,
+            ram_details,
+            link_speed_summary,
         }
     }
 
@@ -318,7 +372,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
         SettingKey::DnsServers => {
             let cmd = if change.target_value == "system" || change.target_value.is_empty() {
                 format!(
-                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses",
+                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses ; ipconfig /flushdns | Out-Null",
                     iface
                 )
             } else {
@@ -329,7 +383,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                     .filter(|s| s != "''")
                     .collect();
                 format!(
-                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses ({})",
+                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses ({}) ; ipconfig /flushdns | Out-Null",
                     iface,
                     list.join(", ")
                 )
@@ -415,6 +469,37 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 requires_elevation: true,
             }
         }
+        SettingKey::UsbSelectiveSuspend => {
+            let val = if change.target_value == "disabled" {
+                0
+            } else {
+                1
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Suspensión selectiva USB (AC) -> {}", change.target_value),
+                command_preview: format!(
+                    "powercfg /setacvalueindex SCHEME_CURRENT {SUBGROUP_USB} {SETTING_USB_SELECTIVE_SUSPEND} {val} ; powercfg /setactive SCHEME_CURRENT"
+                ),
+                requires_elevation: true,
+            }
+        }
+        SettingKey::GpuHardwareScheduling => {
+            // Windows HAGS: 2 = Enabled, 1 = Disabled (takes full effect after reboot).
+            let val = if change.target_value == "enabled" {
+                2
+            } else {
+                1
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("HAGS (HwSchMode) -> {}", change.target_value),
+                command_preview: format!(
+                    "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name 'HwSchMode' -Type DWord -Value {val}"
+                ),
+                requires_elevation: true,
+            }
+        }
     }
 }
 
@@ -438,9 +523,8 @@ fn parse_nic_toggle(raw: &str, when_zero: &str, when_nonzero: &str) -> String {
     }
 }
 
-/// Parses the Current AC Power Setting Index (in seconds) from `powercfg /query`
-/// output in a locale-agnostic way (works on English, Spanish, and other Windows UI languages).
-fn parse_powercfg_ac_minutes(output: &str) -> Option<u32> {
+/// Parses the raw Current AC Power Setting Index from `powercfg /query` in a locale-agnostic way.
+fn parse_powercfg_ac_raw(output: &str) -> Option<u32> {
     let mut hex_values: Vec<u32> = Vec::new();
     for line in output.lines() {
         let lower = line.to_ascii_lowercase();
@@ -448,20 +532,24 @@ fn parse_powercfg_ac_minutes(output: &str) -> Option<u32> {
             .split_whitespace()
             .rev()
             .find(|tok| tok.starts_with("0x") || tok.starts_with("0X"))
-            && let Ok(secs) = u32::from_str_radix(&hex_token[2..], 16)
+            && let Ok(val) = u32::from_str_radix(&hex_token[2..], 16)
         {
-            let mins = if secs == 0 { 0 } else { (secs / 60).max(1) };
             if lower.contains("ac power setting")
                 || lower.contains("ca actual")
                 || lower.contains("current ac")
             {
-                return Some(mins);
+                return Some(val);
             }
-            hex_values.push(mins);
+            hex_values.push(val);
         }
     }
     // In `powercfg /query`, the final two hex indices are always (AC, DC).
     (hex_values.len() >= 2).then(|| hex_values[hex_values.len() - 2])
+}
+
+/// Parses the Current AC Power Setting Index (in seconds) as minutes.
+fn parse_powercfg_ac_minutes(output: &str) -> Option<u32> {
+    parse_powercfg_ac_raw(output).map(|secs| if secs == 0 { 0 } else { (secs / 60).max(1) })
 }
 
 fn resolve_windows_ac_sleep_minutes(standby_out: &str, video_out: &str) -> u32 {
@@ -521,9 +609,11 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 }
 
 fn run_ps(script: &str) -> Option<String> {
+    // Force UTF-8 stdout so PowerShell 5.1 never emits CP850/Windows-1252 mojibake.
+    let utf8_script = format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n{script}");
     run_stdout(
         "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &["-NoProfile", "-NonInteractive", "-Command", &utf8_script],
     )
 }
 

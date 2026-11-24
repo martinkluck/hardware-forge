@@ -22,7 +22,8 @@ use crate::benchmarks::history::{BenchmarkHistory, HistoryEntry};
 use crate::benchmarks::peripherals::{self, AudioChannel, MousePollingTracker};
 use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
-use crate::hardware::{self, HardwareSnapshot, HealthStatus, TelemetryCollector};
+use crate::hardware::smart::{self, DiskSmartReport};
+use crate::hardware::{self, HardwareSnapshot, HealthStatus, SensorBackend, TelemetryCollector};
 use crate::maintenance::{self, StartupItem, TempCacheTarget};
 use crate::optimizer::{ConfigSnapshot, Optimizer};
 use crate::platform::{self, ExecutionPlan, SettingKey, SystemAdapter, SystemSettingsState};
@@ -48,6 +49,7 @@ const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/icon-64.png");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Dashboard,
+    DiskHealth,
     Tests,
     Profiles,
     Maintenance,
@@ -56,8 +58,9 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
-    const ALL: [ActiveTab; 6] = [
+    const ALL: [ActiveTab; 7] = [
         Self::Dashboard,
+        Self::DiskHealth,
         Self::Tests,
         Self::Profiles,
         Self::Maintenance,
@@ -68,6 +71,7 @@ impl ActiveTab {
     fn label(self) -> &'static str {
         match self {
             Self::Dashboard => "Telemetría",
+            Self::DiskHealth => "Salud de Discos",
             Self::Tests => "Tests de Hardware",
             Self::Profiles => "Perfiles y Optimización",
             Self::Maintenance => "Mantenimiento",
@@ -84,16 +88,27 @@ enum ProcessSort {
     Cpu,
 }
 
+/// Optional expanded drill-down view opened by clicking CPU, RAM, or GPU cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelemetryDetail {
+    Cpu,
+    Ram,
+    Gpu,
+}
+
 /// Shared state bridged between background worker threads and the GPUI main view.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AsyncBridge {
     latest_hardware: Option<HardwareSnapshot>,
     system_state: Option<SystemSettingsState>,
     system_loading: bool,
     applying_changes: bool,
     snapshots: Vec<ConfigSnapshot>,
+    smart_disks: Vec<DiskSmartReport>,
+    smart_loading: bool,
     test_results: HashMap<TestKind, TestResult>,
     previous_scores: HashMap<TestKind, HistoryEntry>,
+    benchmark_history: BenchmarkHistory,
     active_progress: Option<TestProgress>,
     suite_running: bool,
     heavy_progress: Option<HeavyProgress>,
@@ -107,12 +122,17 @@ struct AsyncBridge {
     available_update: Option<UpdateInfo>,
     updater_busy: bool,
     update_installed: bool,
+    installed_sensor_app: Option<(SensorBackend, std::path::PathBuf)>,
+    sensor_backend_busy: bool,
     banner_message: Option<(String, bool)>, // (text, is_error)
 }
 
 /// Root GPUI view entity for HardwareForge.
 pub struct HardwareForgeApp {
     active_tab: ActiveTab,
+    telemetry_detail: Option<TelemetryDetail>,
+    dismissed_sensor_prompt: bool,
+    selected_disk_idx: usize,
     process_sort: ProcessSort,
     confirm_kill_pid: Option<u32>,
     stress_mode: StressMode,
@@ -142,10 +162,13 @@ impl HardwareForgeApp {
 
         let initial_snapshots = optimizer.list_snapshots().unwrap_or_default();
         let initial_history = BenchmarkHistory::load();
+        let installed_sensor_app = hardware::detect_installed_sensor_app();
         let bridge = Arc::new(Mutex::new(AsyncBridge {
             system_loading: true,
             snapshots: initial_snapshots,
             previous_scores: initial_history.latest_by_kind(),
+            benchmark_history: initial_history,
+            installed_sensor_app,
             ..Default::default()
         }));
 
@@ -201,6 +224,8 @@ impl HardwareForgeApp {
                             || g.dns_running
                             || g.system_loading
                             || g.applying_changes
+                            || g.smart_loading
+                            || g.sensor_backend_busy
                     })
                     .unwrap_or(false);
                 let interval = if fast {
@@ -222,6 +247,9 @@ impl HardwareForgeApp {
 
         Self {
             active_tab: ActiveTab::Dashboard,
+            telemetry_detail: None,
+            dismissed_sensor_prompt: false,
+            selected_disk_idx: 0,
             process_sort: ProcessSort::Ram,
             confirm_kill_pid: None,
             stress_mode: StressMode::Quick,
@@ -491,6 +519,7 @@ impl HardwareForgeApp {
             });
             persist_benchmark_result(&result);
             if let Ok(mut guard) = bridge.lock() {
+                guard.benchmark_history.record(&result);
                 guard.test_results.insert(kind, result);
                 guard.active_progress = None;
             }
@@ -534,12 +563,125 @@ impl HardwareForgeApp {
                 });
                 persist_benchmark_result(&result);
                 if let Ok(mut guard) = bridge.lock() {
+                    guard.benchmark_history.record(&result);
                     guard.test_results.insert(kind, result);
                 }
             }
             if let Ok(mut guard) = bridge.lock() {
                 guard.active_progress = None;
                 guard.suite_running = false;
+            }
+        });
+        cx.notify();
+    }
+
+    fn install_sensor_backend(&mut self, backend: SensorBackend, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.sensor_backend_busy {
+                return;
+            }
+            guard.sensor_backend_busy = true;
+            guard.banner_message = Some((
+                format!(
+                    "Instalando {} con winget (puede tardar unos segundos y pedir confirmación UAC)...",
+                    backend.label()
+                ),
+                false,
+            ));
+        }
+        thread::spawn(move || {
+            let res = hardware::install_and_launch_sensor_backend(backend);
+            let detected = hardware::detect_installed_sensor_app();
+            if let Ok(mut guard) = bridge.lock() {
+                guard.sensor_backend_busy = false;
+                guard.installed_sensor_app = detected;
+                match res {
+                    Ok(msg) => guard.banner_message = Some((msg, false)),
+                    Err(err) => guard.banner_message = Some((format!("{err}"), true)),
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn launch_installed_sensor(
+        &mut self,
+        path: std::path::PathBuf,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let bridge = Arc::clone(&self.bridge);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.sensor_backend_busy {
+                return;
+            }
+            guard.sensor_backend_busy = true;
+            guard.banner_message = Some((
+                format!("Iniciando {label} (aceptá UAC para cargar el sensor de CPU)..."),
+                false,
+            ));
+        }
+        thread::spawn(move || {
+            let res = hardware::launch_sensor_app(&path);
+            if let Ok(mut guard) = bridge.lock() {
+                guard.sensor_backend_busy = false;
+                match res {
+                    Ok(()) => {
+                        guard.banner_message = Some((
+                            format!(
+                                "{label} iniciado. HardwareForge leerá la temperatura de CPU en unos segundos."
+                            ),
+                            false,
+                        ));
+                    }
+                    Err(err) => guard.banner_message = Some((format!("{err}"), true)),
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn refresh_smart_disks(&mut self, elevated: bool, cx: &mut Context<Self>) {
+        let bridge = Arc::clone(&self.bridge);
+        if let Ok(mut guard) = bridge.lock() {
+            if guard.smart_loading {
+                return;
+            }
+            guard.smart_loading = true;
+            if elevated {
+                guard.banner_message = Some((
+                    "Solicitando acceso de administrador (UAC) para leer registros SMART / NVMe reales...".into(),
+                    false,
+                ));
+            }
+        }
+        thread::spawn(move || {
+            let outcome = if elevated {
+                smart::scan_disks_smart_elevated()
+            } else {
+                Ok(smart::scan_disks_smart())
+            };
+            if let Ok(mut guard) = bridge.lock() {
+                guard.smart_loading = false;
+                match outcome {
+                    Ok(disks) => {
+                        let deep_count = disks.iter().filter(|d| d.deep_smart_read).count();
+                        if elevated {
+                            guard.banner_message = Some((
+                                format!(
+                                    "Lectura SMART completada: {} discos escaneados ({deep_count} con telemetría SMART/NVMe completa).",
+                                    disks.len()
+                                ),
+                                false,
+                            ));
+                        }
+                        guard.smart_disks = disks;
+                    }
+                    Err(err) => {
+                        guard.banner_message = Some((format!("{err}"), true));
+                    }
+                }
             }
         });
         cx.notify();
@@ -1130,6 +1272,7 @@ impl HardwareForgeApp {
                     .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
+                        this.telemetry_detail = None;
                         this.confirm_kill_pid = None;
                         if let Ok(mut guard) = this.bridge.lock() {
                             guard.banner_message = None;
@@ -1138,6 +1281,15 @@ impl HardwareForgeApp {
                             this.request_system_refresh(cx);
                         } else if tab == ActiveTab::Maintenance {
                             this.refresh_maintenance(cx);
+                        } else if tab == ActiveTab::DiskHealth {
+                            let empty = this
+                                .bridge
+                                .lock()
+                                .map(|g| g.smart_disks.is_empty())
+                                .unwrap_or(true);
+                            if empty {
+                                this.refresh_smart_disks(false, cx);
+                            }
                         }
                         cx.notify();
                     }))
@@ -1293,14 +1445,23 @@ impl HardwareForgeApp {
     fn render_dashboard(
         &self,
         hw: &Option<HardwareSnapshot>,
+        installed_sensor: &Option<(SensorBackend, std::path::PathBuf)>,
+        sensor_busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(snap) = hw else {
             return div()
                 .p(px(24.))
                 .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("Leyendo telemetría de hardware...");
+                .child("Leyendo telemetría de hardware...")
+                .into_any_element();
         };
+
+        if let Some(detail) = self.telemetry_detail {
+            return self
+                .render_telemetry_detail(detail, snap, installed_sensor, sensor_busy, cx)
+                .into_any_element();
+        }
 
         let temp_label = snap
             .max_temp_celsius
@@ -1331,7 +1492,11 @@ impl HardwareForgeApp {
                                     .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(format!("{} ({})", disk.mount_point, disk.name)),
+                                    .child(if disk.name.trim().is_empty() {
+                                        disk.mount_point.clone()
+                                    } else {
+                                        format!("{} ({})", disk.mount_point, disk.name.trim())
+                                    }),
                             )
                             .child(
                                 div()
@@ -1417,7 +1582,7 @@ impl HardwareForgeApp {
                             .child(format!("Temperatura máx.: {temp_label}")),
                     ),
             )
-            // Primary dual oscilloscope strip: CPU & RAM
+            // Primary interactive oscilloscope strip: CPU, RAM & GPU (click any card for full detail)
             .child(
                 div()
                     .w_full()
@@ -1427,9 +1592,11 @@ impl HardwareForgeApp {
                     .gap(px(16.))
                     .child(
                         div()
+                            .id("card-detail-cpu")
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .cursor_pointer()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -1438,6 +1605,15 @@ impl HardwareForgeApp {
                             .bg(rgb(theme::BG_PANEL))
                             .border_1()
                             .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_CONTROL))
+                                    .border_color(rgb(theme::ACCENT_CYAN))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.telemetry_detail = Some(TelemetryDetail::Cpu);
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .w_full()
@@ -1457,7 +1633,13 @@ impl HardwareForgeApp {
                                             .text_size(px(20.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme::ACCENT_CYAN))
-                                            .child(format!("{:.1}%", snap.cpu_usage_percent)),
+                                            .child(match snap.cpu_temp_celsius {
+                                                Some(t) => format!(
+                                                    "{:.1}% · {:.0}°C",
+                                                    snap.cpu_usage_percent, t
+                                                ),
+                                                None => format!("{:.1}%", snap.cpu_usage_percent),
+                                            }),
                                     ),
                             )
                             .child(components::telemetry_bars(
@@ -1469,19 +1651,36 @@ impl HardwareForgeApp {
                                 div()
                                     .w_full()
                                     .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!(
-                                        "Frecuencia base/actual: {} MHz · {} hilos activos",
-                                        snap.cpu_frequency_mhz, snap.logical_cores
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!(
+                                                "{} MHz · {} hilos",
+                                                snap.cpu_frequency_mhz, snap.logical_cores
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(theme::ACCENT_CYAN))
+                                            .child("Ver detalle →"),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .id("card-detail-ram")
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
+                            .cursor_pointer()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
@@ -1490,6 +1689,15 @@ impl HardwareForgeApp {
                             .bg(rgb(theme::BG_PANEL))
                             .border_1()
                             .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| {
+                                s.bg(rgb(theme::BG_CONTROL))
+                                    .border_color(rgb(theme::STATUS_PASS))
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.telemetry_detail = Some(TelemetryDetail::Ram);
+                                this.focus_handle.focus(window);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .w_full()
@@ -1524,16 +1732,122 @@ impl HardwareForgeApp {
                                 div()
                                     .w_full()
                                     .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!(
-                                        "Uso {:.1}% · Swap {:.2} GB · {}",
-                                        snap.ram_usage_percent,
-                                        snap.swap_used_gb,
-                                        snap.extras.ram_details
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!(
+                                                "{:.1}% · {}",
+                                                snap.ram_usage_percent, snap.extras.ram_details
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(rgb(theme::STATUS_PASS))
+                                            .child("Ver detalle →"),
+                                    ),
                             ),
-                    ),
+                    )
+                    .when_some(snap.gpu_live.as_ref(), |row, gpu| {
+                        row.child(
+                            div()
+                                .id("card-detail-gpu")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .p(px(16.))
+                                .rounded(px(8.))
+                                .bg(rgb(theme::BG_PANEL))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .hover(|s| {
+                                    s.bg(rgb(theme::BG_CONTROL))
+                                        .border_color(rgb(theme::STATUS_WARN))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.telemetry_detail = Some(TelemetryDetail::Gpu);
+                                    this.focus_handle.focus(window);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_baseline()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child("Gráficos (GPU)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(20.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(theme::STATUS_WARN))
+                                                .child(format!(
+                                                    "{}% · {:.0}°C",
+                                                    gpu.usage_percent, gpu.temp_celsius
+                                                )),
+                                        ),
+                                )
+                                .child(components::telemetry_bars(
+                                    &snap.gpu_history,
+                                    rgb(theme::STATUS_WARN),
+                                    72.0,
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .text_size(px(11.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .child(format!(
+                                                    "VRAM {:.1} / {:.1} GB",
+                                                    gpu.vram_used_mb as f32 / 1024.0,
+                                                    gpu.vram_total_mb as f32 / 1024.0
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(rgb(theme::STATUS_WARN))
+                                                .child("Ver detalle →"),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            // Optional 1-click winget prompt on Windows when CPU temp sensor backend is not active
+            .when(
+                cfg!(target_os = "windows")
+                    && snap.cpu_temp_celsius.is_none()
+                    && !self.dismissed_sensor_prompt,
+                |el| {
+                    el.child(self.render_cpu_sensor_prompt(installed_sensor, sensor_busy, true, cx))
+                },
             )
             // Operational ledger: Hardware inventory + Storage/Network
             .child(
@@ -1843,6 +2157,758 @@ impl HardwareForgeApp {
                     )
                     .child(proc_rows)
             })
+            .into_any_element()
+    }
+
+    fn render_cpu_sensor_prompt(
+        &self,
+        installed_sensor: &Option<(SensorBackend, std::path::PathBuf)>,
+        sensor_busy: bool,
+        allow_dismiss: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut actions = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.));
+
+        if let Some((backend, path)) = installed_sensor {
+            let p = path.clone();
+            let lbl = backend.label();
+            actions = actions.child(
+                div()
+                    .id("launch-sensor-app-btn")
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(rgb(theme::ACCENT_CYAN_BG))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT_CYAN))
+                    .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.launch_installed_sensor(p.clone(), lbl, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(if sensor_busy {
+                                "Iniciando...".to_string()
+                            } else {
+                                format!("Abrir {lbl} ahora")
+                            }),
+                    ),
+            );
+        } else {
+            actions = actions
+                .child(
+                    div()
+                        .id("install-lhm-winget-btn")
+                        .px(px(12.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(rgb(theme::ACCENT_CYAN_BG))
+                        .border_1()
+                        .border_color(rgb(theme::ACCENT_CYAN))
+                        .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.install_sensor_backend(SensorBackend::LibreHardwareMonitor, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(if sensor_busy {
+                                    "Instalando con winget..."
+                                } else {
+                                    "Instalar LibreHardwareMonitor (winget)"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("install-hwinfo-winget-btn")
+                        .px(px(12.))
+                        .py(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .bg(rgb(theme::BG_CONTROL))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.install_sensor_backend(SensorBackend::HwInfo, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child("Instalar HWiNFO64 (winget)"),
+                        ),
+                );
+        }
+
+        if allow_dismiss {
+            actions = actions.child(
+                div()
+                    .id("dismiss-sensor-prompt-btn")
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dismissed_sensor_prompt = true;
+                        cx.notify();
+                    }))
+                    .child("Omitir"),
+            );
+        }
+
+        let subtitle = match installed_sensor {
+            Some((backend, _)) => format!(
+                "{} está instalado pero no está abierto. Abrilo para activar lectura en vivo de temperatura de CPU y RAM.",
+                backend.label()
+            ),
+            None => "Windows no expone la temperatura del CPU sin un proveedor firmado. ¿Querés instalarlo automáticamente con winget? (LibreHardwareMonitor funciona 100% automático; HWiNFO64 usa Shared Memory)."
+                .to_string(),
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_PANEL))
+            .border_1()
+            .border_color(rgb(theme::BORDER_ACTIVE))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(260.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Temperatura en vivo de CPU y RAM no detectada"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(subtitle),
+                    ),
+            )
+            .child(actions)
+    }
+
+    fn render_telemetry_detail(
+        &self,
+        detail: TelemetryDetail,
+        snap: &HardwareSnapshot,
+        installed_sensor: &Option<(SensorBackend, std::path::PathBuf)>,
+        sensor_busy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut switcher = div().flex().flex_row().items_center().gap(px(6.));
+        let tabs: [(TelemetryDetail, &str); 3] = [
+            (TelemetryDetail::Cpu, "CPU"),
+            (TelemetryDetail::Ram, "RAM"),
+            (TelemetryDetail::Gpu, "GPU"),
+        ];
+        for (kind, label) in tabs {
+            if kind == TelemetryDetail::Gpu && snap.gpu_live.is_none() {
+                continue;
+            }
+            let active = detail == kind;
+            switcher = switcher.child(
+                div()
+                    .id(SharedString::from(format!("detail-tab-{kind:?}")))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(theme::ACCENT_CYAN_BG)
+                    } else {
+                        rgb(theme::BG_CONTROL)
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        rgb(theme::ACCENT_CYAN)
+                    } else {
+                        rgb(theme::BORDER_HAIRLINE)
+                    })
+                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.telemetry_detail = Some(kind);
+                        this.focus_handle.focus(window);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(label),
+                    ),
+            );
+        }
+
+        let body = match detail {
+            TelemetryDetail::Cpu => {
+                let cpu_temp_str = snap
+                    .cpu_temp_celsius
+                    .map(|t| match &snap.thermal_source {
+                        Some(src) => format!("{t:.1} °C ({src})"),
+                        None => format!("{t:.1} °C"),
+                    })
+                    .unwrap_or_else(|| {
+                        "No detectada — usá LibreHardwareMonitor o HWiNFO64 abajo".into()
+                    });
+                let mut cores_grid = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(8.));
+                for (idx, &usage) in snap.per_core_usage.iter().enumerate() {
+                    let bar_color = if usage >= 85.0 {
+                        rgb(theme::STATUS_WARN)
+                    } else {
+                        rgb(theme::ACCENT_CYAN)
+                    };
+                    cores_grid = cores_grid.child(
+                        div()
+                            .w(px(136.))
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(0x0E1117))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_size(px(11.))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child(format!("Hilo {idx}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!("{usage:.0}%")),
+                                    ),
+                            )
+                            .child(components::progress_bar(usage, bar_color)),
+                    );
+                }
+
+                let mut top_cpu = div().w_full().min_w_0().flex().flex_col();
+                for p in &snap.top_processes_cpu {
+                    top_cpu = top_cpu.child(components::ledger_row(
+                        format!("{} (PID {})", p.name, p.pid),
+                        format!("{:.1}% CPU · {:.0} MB", p.cpu_percent, p.memory_mb),
+                    ));
+                }
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(snap.cpu_brand.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::ACCENT_CYAN))
+                                            .child(format!("{:.1}%", snap.cpu_usage_percent)),
+                                    ),
+                            )
+                            .child(components::telemetry_bars(
+                                &snap.cpu_history,
+                                rgb(theme::ACCENT_CYAN),
+                                108.0,
+                            ))
+                            .child(components::ledger_row(
+                                "Núcleos físicos / Hilos lógicos",
+                                format!(
+                                    "{} físicos / {} lógicos",
+                                    snap.physical_cores, snap.logical_cores
+                                ),
+                            ))
+                            .child(components::ledger_row(
+                                "Frecuencia base/actual",
+                                format!("{} MHz", snap.cpu_frequency_mhz),
+                            ))
+                            .child(components::ledger_row("Temperatura CPU", cpu_temp_str)),
+                    )
+                    .when(
+                        cfg!(target_os = "windows") && snap.cpu_temp_celsius.is_none(),
+                        |el| {
+                            el.child(self.render_cpu_sensor_prompt(
+                                installed_sensor,
+                                sensor_busy,
+                                false,
+                                cx,
+                            ))
+                        },
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Carga en vivo por hilo ({} hilos)",
+                                        snap.per_core_usage.len()
+                                    )),
+                            )
+                            .child(cores_grid),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Top procesos por CPU"),
+                            )
+                            .child(top_cpu),
+                    )
+                    .into_any_element()
+            }
+            TelemetryDetail::Ram => {
+                let free_gb = (snap.ram_total_gb - snap.ram_used_gb).max(0.0);
+                let ram_temp_str = snap
+                    .ram_temp_celsius
+                    .map(|t| format!("{t:.1} °C"))
+                    .unwrap_or_else(|| {
+                        "Sin sensor térmico DIMM expuesto (habitual en DDR4 o sin LibreHardwareMonitor)".into()
+                    });
+
+                let mut dimm_rows = div().w_full().min_w_0().flex().flex_col();
+                if snap.ram_modules.is_empty() {
+                    dimm_rows = dimm_rows.child(components::ledger_row(
+                        "Configuración",
+                        snap.extras.ram_details.clone(),
+                    ));
+                } else {
+                    for m in &snap.ram_modules {
+                        let volt = m
+                            .voltage_v
+                            .map(|v| format!(" · {v:.2} V"))
+                            .unwrap_or_default();
+                        dimm_rows = dimm_rows.child(components::ledger_row(
+                            format!("{} · {} {}", m.slot, m.manufacturer, m.part_number),
+                            format!(
+                                "{:.0} GB {} · {} MHz{volt}",
+                                m.capacity_gb, m.mem_type, m.speed_mhz
+                            ),
+                        ));
+                    }
+                }
+
+                let mut top_ram = div().w_full().min_w_0().flex().flex_col();
+                for p in &snap.top_processes_ram {
+                    top_ram = top_ram.child(components::ledger_row(
+                        format!("{} (PID {})", p.name, p.pid),
+                        format!("{:.0} MB · {:.1}% CPU", p.memory_mb, p.cpu_percent),
+                    ));
+                }
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!(
+                                                "Memoria del sistema · {}",
+                                                snap.extras.ram_details
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::STATUS_PASS))
+                                            .child(format!(
+                                                "{:.1} / {:.1} GB ({:.1}%)",
+                                                snap.ram_used_gb,
+                                                snap.ram_total_gb,
+                                                snap.ram_usage_percent
+                                            )),
+                                    ),
+                            )
+                            .child(components::telemetry_bars(
+                                &snap.ram_history,
+                                rgb(theme::STATUS_PASS),
+                                108.0,
+                            ))
+                            .child(components::ledger_row(
+                                "Disponible / Swap en uso",
+                                format!(
+                                    "{free_gb:.1} GB libres · Swap {:.2} GB",
+                                    snap.swap_used_gb
+                                ),
+                            ))
+                            .child(components::ledger_row("Temperatura RAM", ram_temp_str)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Módulos físicos instalados ({} DIMMs)",
+                                        snap.ram_modules.len()
+                                    )),
+                            )
+                            .child(dimm_rows),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Top procesos por memoria RAM"),
+                            )
+                            .child(top_ram),
+                    )
+                    .into_any_element()
+            }
+            TelemetryDetail::Gpu => {
+                let Some(gpu) = &snap.gpu_live else {
+                    return div()
+                        .p(px(16.))
+                        .text_color(rgb(theme::TEXT_SECONDARY))
+                        .child("No hay telemetría GPU detallada disponible.")
+                        .into_any_element();
+                };
+                let vram_pct = if gpu.vram_total_mb > 0 {
+                    (gpu.vram_used_mb as f32 / gpu.vram_total_mb as f32) * 100.0
+                } else {
+                    0.0
+                };
+                let power_pct = if gpu.power_limit_w > 0.0 {
+                    (gpu.power_draw_w / gpu.power_limit_w) * 100.0
+                } else {
+                    0.0
+                };
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(snap.extras.gpu_summary.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(24.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::STATUS_WARN))
+                                            .child(format!(
+                                                "{}% · {:.1} °C",
+                                                gpu.usage_percent, gpu.temp_celsius
+                                            )),
+                                    ),
+                            )
+                            .child(components::telemetry_bars(
+                                &snap.gpu_history,
+                                rgb(theme::STATUS_WARN),
+                                108.0,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(16.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Telemetría en vivo de GPU"),
+                            )
+                            .child(components::ledger_row(
+                                "Driver NVIDIA",
+                                if gpu.driver_version.is_empty() {
+                                    "N/D".into()
+                                } else {
+                                    gpu.driver_version.clone()
+                                },
+                            ))
+                            .child(components::ledger_row(
+                                "Memoria VRAM",
+                                format!(
+                                    "{:.2} / {:.2} GB ({vram_pct:.0}%)",
+                                    gpu.vram_used_mb as f32 / 1024.0,
+                                    gpu.vram_total_mb as f32 / 1024.0
+                                ),
+                            ))
+                            .child(components::progress_bar(vram_pct, rgb(theme::ACCENT_CYAN)))
+                            .child(components::ledger_row(
+                                "Reloj GPU (Core) / Reloj VRAM",
+                                format!("{} MHz / {} MHz", gpu.core_clock_mhz, gpu.mem_clock_mhz),
+                            ))
+                            .child(components::ledger_row(
+                                "Consumo energético",
+                                format!(
+                                    "{:.1} W / {:.0} W ({power_pct:.0}%)",
+                                    gpu.power_draw_w, gpu.power_limit_w
+                                ),
+                            ))
+                            .child(components::progress_bar(power_pct, rgb(theme::STATUS_WARN)))
+                            .child(components::ledger_row(
+                                "Ventiladores / Enlace PCIe",
+                                format!(
+                                    "{} · {}",
+                                    gpu.fan_speed_pct
+                                        .map(|f| format!("{f}%"))
+                                        .unwrap_or_else(|| "N/D".into()),
+                                    if gpu.pcie_link.is_empty() {
+                                        "PCIe".into()
+                                    } else {
+                                        gpu.pcie_link.clone()
+                                    }
+                                ),
+                            )),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("telemetry-detail-view")
+            .track_focus(&self.focus_handle)
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.telemetry_detail = None;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .id("telemetry-detail-back-btn")
+                            .flex_shrink_0()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_CYAN))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.telemetry_detail = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT_CYAN))
+                                    .child("← Volver a Telemetría"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(switcher)
+                            .child(
+                                div()
+                                    .id("telemetry-detail-close-btn")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(0x2F1215)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.telemetry_detail = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child("Cerrar (Esc)"),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1851,6 +2917,7 @@ impl HardwareForgeApp {
         hw: &Option<HardwareSnapshot>,
         results: &HashMap<TestKind, TestResult>,
         previous_scores: &HashMap<TestKind, HistoryEntry>,
+        history: &BenchmarkHistory,
         progress: &Option<TestProgress>,
         suite_running: bool,
         heavy_progress: &Option<HeavyProgress>,
@@ -1942,6 +3009,54 @@ impl HardwareForgeApp {
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child(r.suggested_action.clone()),
                             ),
+                    )
+                    .when_some(
+                        {
+                            let recent = history.recent_for_kind(kind, 5);
+                            (!recent.is_empty()).then_some(recent)
+                        },
+                        |el, recent| {
+                            let mut hist_col = div().flex().flex_col().gap(px(2.));
+                            for entry in recent {
+                                let ts = entry
+                                    .recorded_at
+                                    .with_timezone(&chrono::Local)
+                                    .format("%d/%m %H:%M")
+                                    .to_string();
+                                hist_col = hist_col.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .text_size(px(11.))
+                                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(ts))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(entry.primary_metric),
+                                        ),
+                                );
+                            }
+                            el.child(
+                                div()
+                                    .pt(px(6.))
+                                    .border_t_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("HISTORIAL RECIENTE (ÚLTIMAS 5 CORRIDAS)"),
+                                    )
+                                    .child(hist_col),
+                            )
+                        },
                     )
             });
 
@@ -4060,6 +5175,634 @@ impl HardwareForgeApp {
             .child(list)
     }
 
+    fn render_disk_health(
+        &self,
+        disks: &[DiskSmartReport],
+        loading: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let any_deep = disks.iter().any(|d| d.deep_smart_read);
+
+        let mut drive_tabs = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.));
+        for (idx, disk) in disks.iter().enumerate() {
+            let selected = self.selected_disk_idx == idx;
+            let letters = if disk.drive_letters.is_empty() {
+                format!("Disco {}", disk.index)
+            } else {
+                disk.drive_letters.join(" ")
+            };
+            let temp_tag = disk
+                .temperature_c
+                .map(|t| format!("{t}°C"))
+                .unwrap_or_else(|| "--°C".into());
+            let health_tag = disk
+                .health_percent
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| disk.health_status.label().to_string());
+
+            drive_tabs = drive_tabs.child(
+                div()
+                    .id(SharedString::from(format!("smart-disk-tab-{idx}")))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if selected {
+                        rgb(theme::BG_CONTROL)
+                    } else {
+                        rgb(theme::BG_PANEL)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(theme::ACCENT_CYAN)
+                    } else {
+                        rgb(theme::BORDER_HAIRLINE)
+                    })
+                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_disk_idx = idx;
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(theme::status_color(disk.health_status)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!("{letters} · {health_tag} · {temp_tag}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("{} ({:.0} GB)", disk.model, disk.size_gb)),
+                    ),
+            );
+        }
+
+        let selected_disk = disks.get(self.selected_disk_idx).or_else(|| disks.first());
+
+        let detail_body = match selected_disk {
+            None => div()
+                .w_full()
+                .p(px(20.))
+                .rounded(px(8.))
+                .bg(rgb(theme::BG_PANEL))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .text_size(px(13.))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(if loading {
+                    "Escaneando discos físicos y sensores SMART..."
+                } else {
+                    "No se detectaron discos físicos. Probá presionar 'Refrescar'."
+                })
+                .into_any_element(),
+            Some(disk) => {
+                let letters_str = if disk.drive_letters.is_empty() {
+                    format!("PhysicalDrive{}", disk.index)
+                } else {
+                    format!("{} (Disco {})", disk.drive_letters.join(", "), disk.index)
+                };
+                let temp_display = disk
+                    .temperature_c
+                    .map(|t| format!("{t} °C"))
+                    .unwrap_or_else(|| "N/D".into());
+                let temp_status = match disk.temperature_c {
+                    Some(t) if t >= 65 => HealthStatus::Fail,
+                    Some(t) if t >= 52 => HealthStatus::Warn,
+                    _ => HealthStatus::Pass,
+                };
+                let extra_temps_str = if disk.extra_temps_c.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "Sensores: {}",
+                        disk.extra_temps_c
+                            .iter()
+                            .map(|t| format!("{t}°C"))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    )
+                };
+                let rot_str = match disk.rotation_rpm {
+                    Some(rpm) if rpm > 0 => format!("{rpm} RPM"),
+                    _ => format!("{} (Sin partes móviles)", disk.media_type),
+                };
+
+                let mut attr_rows = div().w_full().min_w_0().flex().flex_col();
+                if disk.attributes.is_empty() {
+                    attr_rows = attr_rows.child(
+                        div()
+                            .p(px(16.))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(if cfg!(target_os = "windows") {
+                                "Windows requiere privilegios de administrador para leer las tablas crudas NVMe / SMART (igual que CrystalDiskInfo). Hacé clic en \"Leer SMART completo (Admin)\" arriba para obtener temperatura, vida útil %, TBW, horas de encendido y todos los atributos."
+                            } else {
+                                "No se recibieron atributos SMART detallados para este volumen."
+                            }),
+                    );
+                } else {
+                    // Header row
+                    attr_rows = attr_rows.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .bg(rgb(0x0E1117))
+                            .border_b_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(div().w(px(36.)).flex_shrink_0().child("ID"))
+                            .child(div().flex_1().min_w_0().child("ATRIBUTO SMART / NVME"))
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child("ACTUAL"),
+                            )
+                            .child(div().w(px(52.)).flex_shrink_0().text_right().child("PEOR"))
+                            .child(
+                                div()
+                                    .w(px(56.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child("UMBRAL"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(105.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child("HEX CRUDO"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child("VALOR"),
+                            ),
+                    );
+
+                    for attr in &disk.attributes {
+                        let opt_num =
+                            |v: Option<u8>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+                        attr_rows = attr_rows.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.))
+                                .px(px(12.))
+                                .py(px(7.))
+                                .border_b_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .w(px(36.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(7.))
+                                                .h(px(7.))
+                                                .rounded(px(4.))
+                                                .bg(theme::status_color(attr.status)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ACCENT_CYAN))
+                                                .child(attr.id.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(attr.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(opt_num(attr.current)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(opt_num(attr.worst)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(56.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(opt_num(attr.threshold)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(105.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child(attr.raw_hex.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(160.))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if attr.status == HealthStatus::Pass {
+                                            rgb(theme::TEXT_PRIMARY)
+                                        } else {
+                                            theme::status_color(attr.status)
+                                        })
+                                        .child(attr.raw_display.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    // CrystalDiskInfo Hero: Health + Temperature left, full Identity & Counters right
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .w(px(230.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .p(px(16.))
+                                            .rounded(px(8.))
+                                            .bg(theme::status_bg(disk.health_status))
+                                            .border_1()
+                                            .border_color(theme::status_color(disk.health_status))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                                    .child("ESTADO DE SALUD"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(24.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::status_color(
+                                                        disk.health_status,
+                                                    ))
+                                                    .child(disk.health_label.clone()),
+                                            )
+                                            .when_some(disk.health_percent, |el, pct| {
+                                                el.child(components::progress_bar(
+                                                    pct as f32,
+                                                    theme::status_color(disk.health_status),
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(theme::TEXT_MUTED))
+                                                    .child(format!(
+                                                        "SO: {} · {}",
+                                                        disk.os_health,
+                                                        if disk.deep_smart_read {
+                                                            "SMART crudo verificado"
+                                                        } else {
+                                                            "Solo vista básica"
+                                                        }
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .p(px(16.))
+                                            .rounded(px(8.))
+                                            .bg(rgb(theme::BG_PANEL))
+                                            .border_1()
+                                            .border_color(if disk.temperature_c.is_some() {
+                                                theme::status_color(temp_status)
+                                            } else {
+                                                rgb(theme::BORDER_HAIRLINE)
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                                    .child("TEMPERATURA"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(26.))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if disk.temperature_c.is_some() {
+                                                        theme::status_color(temp_status)
+                                                    } else {
+                                                        rgb(theme::TEXT_MUTED)
+                                                    })
+                                                    .child(temp_display),
+                                            )
+                                            .when(!extra_temps_str.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(theme::TEXT_MUTED))
+                                                        .child(extra_temps_str),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(16.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(theme::BG_PANEL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .pb(px(6.))
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!(
+                                                "{} ({:.1} GB)",
+                                                disk.model, disk.size_gb
+                                            )),
+                                    )
+                                    .child(components::ledger_row("Unidades / Índice", letters_str))
+                                    .child(components::ledger_row(
+                                        "Interfaz / Tipo",
+                                        format!("{} · {}", disk.interface, rot_str),
+                                    ))
+                                    .child(components::ledger_row(
+                                        "Firmware / Serie",
+                                        format!("{} · {}", disk.firmware, disk.serial),
+                                    ))
+                                    .child(components::ledger_row(
+                                        "Horas encendido / Ciclos",
+                                        format!(
+                                            "{} · {} encendidos",
+                                            disk.power_on_hours
+                                                .map(smart::format_hours)
+                                                .unwrap_or_else(|| "N/D".into()),
+                                            disk.power_cycles
+                                                .map(|c| c.to_string())
+                                                .unwrap_or_else(|| "N/D".into())
+                                        ),
+                                    ))
+                                    .child(components::ledger_row(
+                                        "Total Leído / Escrito (TBW)",
+                                        format!(
+                                            "Leído {} · Escrito {}",
+                                            disk.total_reads_gb
+                                                .map(smart::format_data_volume_gb)
+                                                .unwrap_or_else(|| "N/D".into()),
+                                            disk.total_writes_gb
+                                                .map(smart::format_data_volume_gb)
+                                                .unwrap_or_else(|| "N/D".into())
+                                        ),
+                                    ))
+                                    .child(components::ledger_row(
+                                        "Desgaste / Repuestos / Errores",
+                                        format!(
+                                            "Desgaste {} · Spare {} · Errores medios/sectores: {}",
+                                            disk.wear_used_pct
+                                                .map(|w| format!("{w}%"))
+                                                .unwrap_or_else(|| "N/D".into()),
+                                            disk.available_spare_pct
+                                                .map(|s| format!("{s}%"))
+                                                .unwrap_or_else(|| "N/D".into()),
+                                            disk.media_errors
+                                                .or_else(|| {
+                                                    Some(
+                                                        disk.reallocated_sectors.unwrap_or(0)
+                                                            + disk.pending_sectors.unwrap_or(0)
+                                                            + disk
+                                                                .uncorrectable_sectors
+                                                                .unwrap_or(0),
+                                                    )
+                                                })
+                                                .map(|e| e.to_string())
+                                                .unwrap_or_else(|| "0".into())
+                                        ),
+                                    )),
+                            ),
+                    )
+                    // Full SMART / NVMe Attribute Table
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(px(8.))
+                            .bg(rgb(theme::BG_PANEL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .border_b_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(format!(
+                                        "Atributos SMART / NVMe ({} entradas)",
+                                        disk.attributes.len()
+                                    )),
+                            )
+                            .child(attr_rows),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("Salud de Discos (SMART / NVMe)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Diagnóstico directo por IOCTL nativo NVMe/ATA: vida útil %, TBW, temperatura, horas encendido y tabla SMART completa."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("smart-refresh-btn")
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(rgb(theme::BG_CONTROL))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER_HAIRLINE))
+                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_smart_disks(false, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(if loading {
+                                                "Escaneando..."
+                                            } else {
+                                                "Refrescar"
+                                            }),
+                                    ),
+                            )
+                            .when(cfg!(target_os = "windows"), |el| {
+                                el.child(
+                                    div()
+                                        .id("smart-deep-uac-btn")
+                                        .px(px(14.))
+                                        .py(px(8.))
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(if !any_deep {
+                                            rgb(theme::ACCENT_CYAN_BG)
+                                        } else {
+                                            rgb(theme::BG_CONTROL)
+                                        })
+                                        .border_1()
+                                        .border_color(rgb(theme::ACCENT_CYAN))
+                                        .hover(|s| s.bg(rgb(theme::ACCENT_CYAN_HOVER)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_smart_disks(true, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(if loading {
+                                                    "Leyendo SMART..."
+                                                } else if any_deep {
+                                                    "Leer umbrales ATA (Admin)"
+                                                } else {
+                                                    "Leer SMART completo (Admin)"
+                                                }),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            .child(drive_tabs)
+            .child(detail_body)
+    }
+
     fn render_settings(
         &self,
         update_status: &Option<String>,
@@ -4316,104 +6059,52 @@ impl Render for HardwareForgeApp {
                 .into_any_element();
         }
 
-        let (
-            hw,
-            system_state,
-            system_loading,
-            applying,
-            snapshots,
-            test_results,
-            previous_scores,
-            active_progress,
-            suite_running,
-            heavy_progress,
-            heavy_report,
-            dns_results,
-            dns_running,
-            startup_items,
-            temp_caches,
-            maintenance_loading,
-            update_status,
-            available,
-            busy,
-            update_installed,
-            banner,
-        ) = match self.bridge.lock() {
-            Ok(g) => (
-                g.latest_hardware.clone(),
-                g.system_state.clone(),
-                g.system_loading,
-                g.applying_changes,
-                g.snapshots.clone(),
-                g.test_results.clone(),
-                g.previous_scores.clone(),
-                g.active_progress.clone(),
-                g.suite_running,
-                g.heavy_progress.clone(),
-                g.heavy_report.clone(),
-                g.dns_results.clone(),
-                g.dns_running,
-                g.startup_items.clone(),
-                g.temp_caches.clone(),
-                g.maintenance_loading,
-                g.update_status.clone(),
-                g.available_update.clone(),
-                g.updater_busy,
-                g.update_installed,
-                g.banner_message.clone(),
-            ),
-            Err(_) => (
-                None,
-                None,
-                false,
-                false,
-                Vec::new(),
-                HashMap::new(),
-                HashMap::new(),
-                None,
-                false,
-                None,
-                None,
-                Vec::new(),
-                false,
-                Vec::new(),
-                Vec::new(),
-                false,
-                None,
-                None,
-                false,
-                false,
-                None,
-            ),
-        };
+        let b = self.bridge.lock().map(|g| g.clone()).unwrap_or_default();
 
         let content = match self.active_tab {
-            ActiveTab::Dashboard => self.render_dashboard(&hw, cx).into_any_element(),
+            ActiveTab::Dashboard => self
+                .render_dashboard(
+                    &b.latest_hardware,
+                    &b.installed_sensor_app,
+                    b.sensor_backend_busy,
+                    cx,
+                )
+                .into_any_element(),
+            ActiveTab::DiskHealth => self
+                .render_disk_health(&b.smart_disks, b.smart_loading, cx)
+                .into_any_element(),
             ActiveTab::Tests => self
                 .render_tests(
-                    &hw,
-                    &test_results,
-                    &previous_scores,
-                    &active_progress,
-                    suite_running,
-                    &heavy_progress,
-                    &heavy_report,
-                    &dns_results,
-                    dns_running,
+                    &b.latest_hardware,
+                    &b.test_results,
+                    &b.previous_scores,
+                    &b.benchmark_history,
+                    &b.active_progress,
+                    b.suite_running,
+                    &b.heavy_progress,
+                    &b.heavy_report,
+                    &b.dns_results,
+                    b.dns_running,
                     cx,
                 )
                 .into_any_element(),
             ActiveTab::Profiles => self
-                .render_profiles(&system_state, system_loading, applying, cx)
+                .render_profiles(&b.system_state, b.system_loading, b.applying_changes, cx)
                 .into_any_element(),
             ActiveTab::Maintenance => self
-                .render_maintenance(&startup_items, &temp_caches, maintenance_loading, cx)
+                .render_maintenance(&b.startup_items, &b.temp_caches, b.maintenance_loading, cx)
                 .into_any_element(),
             ActiveTab::Snapshots => self
-                .render_snapshots(&system_state, &snapshots, cx)
+                .render_snapshots(&b.system_state, &b.snapshots, cx)
                 .into_any_element(),
             ActiveTab::Settings => self
-                .render_settings(&update_status, &available, busy, update_installed, cx)
+                .render_settings(
+                    &b.update_status,
+                    &b.available_update,
+                    b.updater_busy,
+                    b.update_installed,
+                    cx,
+                )
                 .into_any_element(),
         };
 
@@ -4426,7 +6117,7 @@ impl Render for HardwareForgeApp {
             .overflow_hidden()
             .bg(rgb(theme::BG_CANVAS))
             .text_color(rgb(theme::TEXT_PRIMARY))
-            .child(self.render_rail(&hw, available.is_some(), cx))
+            .child(self.render_rail(&b.latest_hardware, b.available_update.is_some(), cx))
             .child(
                 div()
                     .flex_1()
@@ -4447,7 +6138,7 @@ impl Render for HardwareForgeApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(16.))
-                                    .when_some(banner, |el, (msg, is_err)| {
+                                    .when_some(b.banner_message, |el, (msg, is_err)| {
                                         el.child(
                                             div()
                                                 .w_full()

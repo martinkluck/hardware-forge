@@ -22,6 +22,13 @@ pub enum ProfileKind {
     Custom,
 }
 
+fn default_disabled() -> String {
+    "disabled".into()
+}
+fn default_enabled() -> String {
+    "enabled".into()
+}
+
 /// Editable target values backing [`ProfileKind::Custom`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomProfileSettings {
@@ -32,6 +39,10 @@ pub struct CustomProfileSettings {
     pub network_low_latency: String,
     pub game_mode: String,
     pub foreground_priority: String,
+    #[serde(default = "default_disabled")]
+    pub usb_selective_suspend: String,
+    #[serde(default = "default_enabled")]
+    pub gpu_hardware_scheduling: String,
 }
 
 impl Default for CustomProfileSettings {
@@ -44,6 +55,8 @@ impl Default for CustomProfileSettings {
             network_low_latency: "optimized".into(),
             game_mode: "disabled".into(),
             foreground_priority: "balanced".into(),
+            usb_selective_suspend: "disabled".into(),
+            gpu_hardware_scheduling: "enabled".into(),
         }
     }
 }
@@ -104,6 +117,20 @@ impl CustomProfileSettings {
                     "balanced".into()
                 } else {
                     "foreground".into()
+                };
+            }
+            SettingKey::UsbSelectiveSuspend => {
+                self.usb_selective_suspend = if self.usb_selective_suspend == "disabled" {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                };
+            }
+            SettingKey::GpuHardwareScheduling => {
+                self.gpu_hardware_scheduling = if self.gpu_hardware_scheduling == "enabled" {
+                    "disabled".into()
+                } else {
+                    "enabled".into()
                 };
             }
         }
@@ -267,6 +294,18 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::High,
                 "Prioridad personalizada de aplicaciones en primer plano.",
             ),
+            (
+                SettingKey::UsbSelectiveSuspend,
+                &custom.usb_selective_suspend,
+                ImpactLevel::Medium,
+                "Control de suspensión selectiva de puertos USB en corriente (AC).",
+            ),
+            (
+                SettingKey::GpuHardwareScheduling,
+                &custom.gpu_hardware_scheduling,
+                ImpactLevel::Medium,
+                "Programación de GPU acelerada por hardware (HAGS en Windows).",
+            ),
         ];
         return custom_specs
             .into_iter()
@@ -334,6 +373,18 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Low,
                 "Reparto equitativo de CPU entre apps activas y sincronización en segundo plano.",
             ),
+            (
+                SettingKey::UsbSelectiveSuspend,
+                "enabled",
+                ImpactLevel::Low,
+                "Permite ahorrar energía en puertos USB inactivos durante tareas de oficina.",
+            ),
+            (
+                SettingKey::GpuHardwareScheduling,
+                "enabled",
+                ImpactLevel::Low,
+                "Descarga el scheduler gráfico a la GPU dedicada cuando está soportado.",
+            ),
         ],
         ProfileKind::HeavyOffice => vec![
             (
@@ -377,6 +428,18 @@ pub fn evaluate_profile_with_custom(
                 "foreground",
                 ImpactLevel::High,
                 "Asigna prioridad de planificación a la ventana activa (Excel/Word) para respuesta inmediata.",
+            ),
+            (
+                SettingKey::UsbSelectiveSuspend,
+                "disabled",
+                ImpactLevel::Low,
+                "Evita cortes en hubs USB, docks y periféricos durante sesiones de oficina pesadas.",
+            ),
+            (
+                SettingKey::GpuHardwareScheduling,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene aceleración de interfaz y gráficos pesados gestionada por la GPU.",
             ),
         ],
         ProfileKind::Developer => vec![
@@ -422,6 +485,18 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::High,
                 "Reparte CPU equitativamente entre el IDE en primer plano y los builds/servicios en segundo plano.",
             ),
+            (
+                SettingKey::UsbSelectiveSuspend,
+                "disabled",
+                ImpactLevel::Medium,
+                "Evita desconexiones en dispositivos USB de depuración (Android/ESP32/docks/teclados).",
+            ),
+            (
+                SettingKey::GpuHardwareScheduling,
+                "enabled",
+                ImpactLevel::Low,
+                "Mantiene HAGS activo para aceleración fluida del IDE y emuladores.",
+            ),
         ],
         ProfileKind::Gamer => vec![
             (
@@ -466,6 +541,18 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::High,
                 "Prioriza el proceso activo en primer plano para estabilizar frametimes p99.",
             ),
+            (
+                SettingKey::UsbSelectiveSuspend,
+                "disabled",
+                ImpactLevel::High,
+                "Evita micro-cortes de energía en mouse 1000 Hz+, teclados gaming y auriculares/DAC USB.",
+            ),
+            (
+                SettingKey::GpuHardwareScheduling,
+                "enabled",
+                ImpactLevel::Medium,
+                "Reduce latencia de cola de cuadros delegando el scheduling directamente a la GPU (HAGS).",
+            ),
         ],
     };
 
@@ -500,8 +587,8 @@ mod tests {
 
     fn sample_balanced_state() -> SystemSettingsState {
         SystemSettingsState {
-            platform: PlatformKind::MacOs,
-            primary_network_service: "Wi-Fi".into(),
+            platform: PlatformKind::Windows,
+            primary_network_service: "Ethernet".into(),
             power_mode: "balanced".into(),
             ac_sleep_minutes: 15,
             dns_servers: "system".into(),
@@ -509,6 +596,8 @@ mod tests {
             network_low_latency: "default".into(),
             game_mode: "disabled".into(),
             foreground_priority: "balanced".into(),
+            usb_selective_suspend: "enabled".into(),
+            gpu_hardware_scheduling: "disabled".into(),
         }
     }
 
@@ -516,7 +605,7 @@ mod tests {
     fn gamer_profile_flags_all_latency_and_power_upgrades() {
         let state = sample_balanced_state();
         let recs = evaluate_profile(ProfileKind::Gamer, &state);
-        assert_eq!(recs.len(), 7);
+        assert_eq!(recs.len(), 9);
         assert!(recs.iter().all(|r| !r.already_optimal));
     }
 
@@ -537,7 +626,8 @@ mod tests {
 
     #[test]
     fn light_office_marks_matching_settings_as_optimal() {
-        let state = sample_balanced_state();
+        let mut state = sample_balanced_state();
+        state.gpu_hardware_scheduling = "enabled".into();
         let recs = evaluate_profile(ProfileKind::LightOffice, &state);
         let pending: Vec<_> = recs.iter().filter(|r| !r.already_optimal).collect();
         // Only DNS differs from Light Office defaults.

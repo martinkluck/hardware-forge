@@ -67,15 +67,21 @@ pub enum SettingKey {
     GameMode,
     /// Foreground application CPU scheduling priority.
     ForegroundPriority,
+    /// USB Selective Suspend while on AC power (prevents mouse/DAC micro-drops).
+    UsbSelectiveSuspend,
+    /// Windows Hardware-Accelerated GPU Scheduling (HAGS).
+    GpuHardwareScheduling,
 }
 
 impl SettingKey {
     /// High-level category used to group recommendations in the UI.
     pub fn category(self) -> &'static str {
         match self {
-            Self::PowerMode | Self::AcSleepMinutes => "Energía",
+            Self::PowerMode | Self::AcSleepMinutes | Self::UsbSelectiveSuspend => "Energía",
             Self::DnsServers | Self::NetworkPowerSaving | Self::NetworkLowLatency => "Red",
-            Self::GameMode | Self::ForegroundPriority => "Sistema y CPU",
+            Self::GameMode | Self::ForegroundPriority | Self::GpuHardwareScheduling => {
+                "Sistema y GPU"
+            }
         }
     }
 
@@ -89,8 +95,14 @@ impl SettingKey {
             Self::NetworkLowLatency => "Baja latencia TCP / Red",
             Self::GameMode => "Modo de rendimiento interactivo / Game Mode",
             Self::ForegroundPriority => "Prioridad de aplicaciones en primer plano",
+            Self::UsbSelectiveSuspend => "Suspensión selectiva de puertos USB (AC)",
+            Self::GpuHardwareScheduling => "Programación de GPU acelerada por hardware (HAGS)",
         }
     }
+}
+
+fn default_na() -> String {
+    "n/a".to_string()
 }
 
 /// Snapshot of the current OS tunable settings read from the host machine.
@@ -113,6 +125,12 @@ pub struct SystemSettingsState {
     pub game_mode: String,
     /// Foreground scheduling bias (`balanced` / `foreground`).
     pub foreground_priority: String,
+    /// USB selective suspend on AC (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub usb_selective_suspend: String,
+    /// Hardware-Accelerated GPU Scheduling (`enabled` / `disabled` / `n/a`).
+    #[serde(default = "default_na")]
+    pub gpu_hardware_scheduling: String,
 }
 
 impl SystemSettingsState {
@@ -126,6 +144,8 @@ impl SystemSettingsState {
             SettingKey::NetworkLowLatency => self.network_low_latency.clone(),
             SettingKey::GameMode => self.game_mode.clone(),
             SettingKey::ForegroundPriority => self.foreground_priority.clone(),
+            SettingKey::UsbSelectiveSuspend => self.usb_selective_suspend.clone(),
+            SettingKey::GpuHardwareScheduling => self.gpu_hardware_scheduling.clone(),
         }
     }
 
@@ -331,6 +351,12 @@ pub mod fake {
                         SettingKey::GameMode => state.game_mode = value.to_string(),
                         SettingKey::ForegroundPriority => {
                             state.foreground_priority = value.to_string()
+                        }
+                        SettingKey::UsbSelectiveSuspend => {
+                            state.usb_selective_suspend = value.to_string()
+                        }
+                        SettingKey::GpuHardwareScheduling => {
+                            state.gpu_hardware_scheduling = value.to_string()
                         }
                     }
                 }

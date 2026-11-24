@@ -2463,9 +2463,10 @@ dependencies = [
 
 [[package]]
 name = "hardware-forge"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "blade-graphics",
  "chrono",
  "dirs 6.0.0",
  "gpui",

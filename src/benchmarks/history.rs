@@ -86,6 +86,17 @@ impl BenchmarkHistory {
         map
     }
 
+    /// Returns up to `limit` most recent entries for `kind`, ordered newest first.
+    pub fn recent_for_kind(&self, kind: TestKind, limit: usize) -> Vec<HistoryEntry> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|e| e.kind == kind)
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
     /// Computes a human-readable delta comparing `current_score` against the
     /// previous recorded run for `kind`.
     pub fn format_delta(

@@ -71,6 +71,8 @@ impl SystemAdapter for MacOsAdapter {
             network_low_latency,
             game_mode,
             foreground_priority,
+            usb_selective_suspend: "n/a".to_string(),
+            gpu_hardware_scheduling: "n/a".to_string(),
         })
     }
 
@@ -210,7 +212,10 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
         }
         SettingKey::DnsServers => {
             let cmd = if change.target_value == "system" || change.target_value.is_empty() {
-                format!("networksetup -setdnsservers {} Empty", service)
+                format!(
+                    "networksetup -setdnsservers {} Empty && dscacheutil -flushcache",
+                    service
+                )
             } else {
                 let servers: Vec<&str> = change
                     .target_value
@@ -219,7 +224,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                     .filter(|s| !s.is_empty())
                     .collect();
                 format!(
-                    "networksetup -setdnsservers {} {}",
+                    "networksetup -setdnsservers {} {} && dscacheutil -flushcache",
                     service,
                     servers.join(" ")
                 )
@@ -292,6 +297,12 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 requires_elevation: false,
             }
         }
+        SettingKey::UsbSelectiveSuspend | SettingKey::GpuHardwareScheduling => PlannedCommand {
+            key: change.key,
+            description: "Ajuste exclusivo de Windows (sin cambios en macOS)".to_string(),
+            command_preview: "true".to_string(),
+            requires_elevation: false,
+        },
     }
 }
 
@@ -530,7 +541,7 @@ Currently in use:
         let cmd = command_for_change(&change);
         assert_eq!(
             cmd.command_preview,
-            "networksetup -setdnsservers 'Wi-Fi' 1.1.1.1 8.8.8.8"
+            "networksetup -setdnsservers 'Wi-Fi' 1.1.1.1 8.8.8.8 && dscacheutil -flushcache"
         );
         assert!(cmd.requires_elevation);
 

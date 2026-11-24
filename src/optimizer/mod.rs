@@ -143,6 +143,8 @@ impl Optimizer {
             SettingKey::NetworkLowLatency,
             SettingKey::GameMode,
             SettingKey::ForegroundPriority,
+            SettingKey::UsbSelectiveSuspend,
+            SettingKey::GpuHardwareScheduling,
         ];
         let snapshot = ConfigSnapshot {
             id: id.clone(),
@@ -217,6 +219,8 @@ mod tests {
             network_low_latency: "default".into(),
             game_mode: "disabled".into(),
             foreground_priority: "balanced".into(),
+            usb_selective_suspend: "enabled".into(),
+            gpu_hardware_scheduling: "disabled".into(),
         };
 
         let adapter = FakeSystemAdapter::new(initial.clone());

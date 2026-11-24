@@ -10,6 +10,7 @@
 //! - **Frame Pacing**: high-frequency timer & 60 Hz frame-budget stability check.
 
 pub mod dns;
+pub mod gpu;
 pub mod heavy;
 pub mod history;
 pub mod peripherals;
@@ -83,7 +84,7 @@ impl TestKind {
             Self::RamIntegrity => "Integridad y ancho de banda de RAM",
             Self::DiskIo => "Rendimiento secuencial y 4K de Disco",
             Self::NetworkLatency => "Latencia, Jitter, DNS y Bufferbloat",
-            Self::GpuThroughput => "Cómputo Vectorial 3D (CPU FP32)",
+            Self::GpuThroughput => "Estrés y Cómputo Real de GPU (Vulkan / Metal)",
             Self::FramePacing => "Estabilidad de Frame Pacing / Temporizador",
         }
     }
@@ -98,7 +99,7 @@ impl TestKind {
                 "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS y Bufferbloat bajo carga"
             }
             Self::GpuThroughput => {
-                "Transformaciones matriciales 4x4 FP32 en CPU y estabilidad numérica"
+                "Compute shader FP32 real en GPU (TFLOPS/GFLOPS, throttling e integridad VRAM)"
             }
             Self::FramePacing => {
                 "Precisión del reloj del sistema y estabilidad de intervalos de 16.6 ms"
@@ -800,7 +801,8 @@ where
     }
 }
 
-/// Evaluates FP32 3D transform / shader-style matrix throughput and numerical consistency.
+/// Evaluates real GPU FP32 compute throughput (Vulkan on Windows, Metal on macOS)
+/// and falls back to CPU FP32 vector transforms if no hardware GPU is available.
 pub fn run_gpu_throughput<F>(
     mode: StressMode,
     cancel: &Arc<AtomicBool>,
@@ -809,6 +811,10 @@ pub fn run_gpu_throughput<F>(
 where
     F: Fn(u8, &str),
 {
+    if let Some(gpu_res) = gpu::try_run_gpu_compute_stress(mode, cancel, on_progress) {
+        return gpu_res;
+    }
+
     let start = Instant::now();
     let total_batches = match mode {
         StressMode::Quick => 240usize,
@@ -1178,6 +1184,10 @@ fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+pub(crate) fn cancelled_result_pub(kind: TestKind, start: Instant) -> TestResult {
+    cancelled_result(kind, start)
 }
 
 fn cancelled_result(kind: TestKind, start: Instant) -> TestResult {

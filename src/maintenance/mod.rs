@@ -296,6 +296,7 @@ fn list_windows_startup_items() -> Vec<StartupItem> {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $approvedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
 $approved = if (Test-Path $approvedPath) { Get-ItemProperty -Path $approvedPath -ErrorAction SilentlyContinue } else { $null }
 $res = @()
