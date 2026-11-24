@@ -6,10 +6,11 @@
 
 use crate::platform::{
     ExecutionPlan, ExecutionReport, HardwareExtras, PlannedCommand, PlatformKind, SettingChange,
-    SettingKey, SystemAdapter, SystemSettingsState,
+    SettingKey, SystemAdapter, SystemSettingsState, parse_valid_dns_ips,
 };
 use anyhow::{Context, Result};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -115,51 +116,77 @@ impl SystemAdapter for MacOsAdapter {
             });
         }
 
-        if !plan.requires_elevation {
-            let mut stdout_acc = String::new();
-            let mut stderr_acc = String::new();
-            for cmd in &plan.commands {
-                let output = Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(&cmd.command_preview)
-                    .output()
-                    .with_context(|| format!("Error ejecutando: {}", cmd.command_preview))?;
-                stdout_acc.push_str(&String::from_utf8_lossy(&output.stdout));
-                stderr_acc.push_str(&String::from_utf8_lossy(&output.stderr));
-                if !output.status.success() {
-                    return Ok(ExecutionReport {
-                        applied_count: 0,
-                        stdout: stdout_acc,
-                        stderr: stderr_acc,
-                        succeeded: false,
-                    });
-                }
+        // Always execute user-scoped commands (e.g., `defaults write NSGlobalDomain`)
+        // under the current user's UID rather than inside the root `osascript` batch,
+        // otherwise they silently write into `/var/root/Library/Preferences`.
+        let (user_cmds, elevated_cmds): (Vec<&PlannedCommand>, Vec<&PlannedCommand>) = plan
+            .commands
+            .iter()
+            .partition(|cmd| !cmd.requires_elevation);
+
+        let mut total_applied = 0usize;
+        let mut stdout_acc = String::new();
+        let mut stderr_acc = String::new();
+
+        for cmd in &user_cmds {
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&cmd.command_preview)
+                .output()
+                .with_context(|| format!("Error ejecutando: {}", cmd.command_preview))?;
+            stdout_acc.push_str(&String::from_utf8_lossy(&output.stdout));
+            stderr_acc.push_str(&String::from_utf8_lossy(&output.stderr));
+            if !output.status.success() {
+                return Ok(ExecutionReport {
+                    applied_count: total_applied,
+                    stdout: stdout_acc,
+                    stderr: stderr_acc,
+                    succeeded: false,
+                });
             }
+            total_applied += 1;
+        }
+
+        if elevated_cmds.is_empty() {
             return Ok(ExecutionReport {
-                applied_count: plan.commands.len(),
+                applied_count: total_applied,
                 stdout: stdout_acc,
                 stderr: stderr_acc,
                 succeeded: true,
             });
         }
 
-        // Write a single owner-only temporary shell script and run it via a single
-        // native macOS administrator dialog (Touch ID / password).
-        let script_path =
-            std::env::temp_dir().join(format!("hardware-forge-apply-{}.sh", std::process::id()));
-        let mut script = String::from("#!/bin/sh\nset -e\n");
-        for cmd in &plan.commands {
-            script.push_str(&cmd.command_preview);
-            script.push('\n');
-        }
-        fs::write(&script_path, &script)
+        // Write a single owner-only temporary shell script via `tempfile` and run it
+        // via a single native macOS administrator dialog (Touch ID / password).
+        let mut script_file = tempfile::Builder::new()
+            .prefix("hardware-forge-apply-")
+            .suffix(".sh")
+            .tempfile()
             .with_context(|| "No se pudo crear el script temporal de optimización")?;
+        let count_path = tempfile::Builder::new()
+            .prefix("hardware-forge-cnt-")
+            .suffix(".txt")
+            .tempfile()
+            .with_context(|| "No se pudo crear archivo temporal de progreso")?
+            .into_temp_path();
+
+        let count_sh = shell_escape(&count_path.to_string_lossy());
+        let mut script = format!(
+            "#!/bin/sh\nset -e\napplied=0\ntrap 'printf \"%s\" \"$applied\" > {count_sh}' EXIT\n"
+        );
+        for cmd in &elevated_cmds {
+            script.push_str(&cmd.command_preview);
+            script.push_str("\napplied=$((applied + 1))\n");
+        }
+        script_file.write_all(script.as_bytes())?;
+        script_file.flush()?;
+        let script_path = script_file.into_temp_path();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))?;
 
-        let escaped_path = script_path.to_string_lossy().replace('\'', "'\\''");
+        let sh_cmd = format!("/bin/sh {}", shell_escape(&script_path.to_string_lossy()));
         let applescript = format!(
-            "do shell script \"/bin/sh '{}'\" with administrator privileges",
-            escaped_path
+            "do shell script \"{}\" with administrator privileges",
+            escape_applescript_string(&sh_cmd)
         );
 
         let output = Command::new("osascript")
@@ -168,16 +195,30 @@ impl SystemAdapter for MacOsAdapter {
             .output()
             .with_context(|| "No se pudo invocar el diálogo de privilegios de macOS")?;
 
-        let _ = fs::remove_file(&script_path);
+        let elevated_applied = fs::read_to_string(&count_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                if output.status.success() {
+                    elevated_cmds.len()
+                } else {
+                    0
+                }
+            });
+        total_applied += elevated_applied;
+
+        stdout_acc.push_str(&String::from_utf8_lossy(&output.stdout));
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        if raw_stderr.contains("User canceled") || raw_stderr.contains("(-128)") {
+            stderr_acc.push_str("Autorización de administrador cancelada por el usuario.");
+        } else {
+            stderr_acc.push_str(&raw_stderr);
+        }
 
         Ok(ExecutionReport {
-            applied_count: if output.status.success() {
-                plan.commands.len()
-            } else {
-                0
-            },
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            applied_count: total_applied,
+            stdout: stdout_acc,
+            stderr: stderr_acc,
             succeeded: output.status.success(),
         })
     }
@@ -211,23 +252,20 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             }
         }
         SettingKey::DnsServers => {
-            let cmd = if change.target_value == "system" || change.target_value.is_empty() {
-                format!(
+            let cmd = match parse_valid_dns_ips(&change.target_value) {
+                Ok(ips) if ips.is_empty() => format!(
                     "networksetup -setdnsservers {} Empty && dscacheutil -flushcache",
                     service
-                )
-            } else {
-                let servers: Vec<&str> = change
-                    .target_value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                format!(
-                    "networksetup -setdnsservers {} {} && dscacheutil -flushcache",
-                    service,
-                    servers.join(" ")
-                )
+                ),
+                Ok(ips) => {
+                    let servers: Vec<String> = ips.iter().map(ToString::to_string).collect();
+                    format!(
+                        "networksetup -setdnsservers {} {} && dscacheutil -flushcache",
+                        service,
+                        servers.join(" ")
+                    )
+                }
+                Err(_) => "echo 'Dirección IP DNS inválida' >&2; exit 1".to_string(),
             };
             PlannedCommand {
                 key: change.key,
@@ -260,7 +298,10 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Ajustar TCP delayed_ack -> {}", delayed_ack),
+                description: format!(
+                    "Ajustar TCP delayed_ack -> {} (sesión actual hasta reiniciar)",
+                    delayed_ack
+                ),
                 command_preview: format!("sysctl -w net.inet.tcp.delayed_ack={}", delayed_ack),
                 requires_elevation: true,
             }
@@ -308,6 +349,19 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
 
 fn shell_escape(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+fn escape_applescript_string(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn detect_default_route_device() -> Option<String> {
+    let route_out = run_stdout("route", &["-n", "get", "default"])?;
+    route_out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("interface:").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }
 
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
@@ -468,7 +522,8 @@ fn parse_ioreg_u64(raw: &str, key: &str) -> Option<u64> {
 }
 
 fn read_macos_link_speed() -> Option<String> {
-    let out = run_stdout("ifconfig", &["en0"])?;
+    let iface = detect_default_route_device().unwrap_or_else(|| "en0".into());
+    let out = run_stdout("ifconfig", &[&iface])?;
     let mut media = None;
     let mut active = false;
     for line in out.lines() {
@@ -480,7 +535,7 @@ fn read_macos_link_speed() -> Option<String> {
             media = Some(m.trim().to_string());
         }
     }
-    let service = detect_primary_network_service().unwrap_or_else(|| "en0".into());
+    let service = detect_primary_network_service().unwrap_or(iface);
     if active {
         if let Some(m) = media {
             return Some(format!("{service} · {m}"));
@@ -507,6 +562,22 @@ fn read_macos_ram_type() -> Option<String> {
         let trimmed = line.trim();
         if let Some(chip) = trimmed.strip_prefix("Chip:") {
             return Some(format!("Memoria Unificada · {}", chip.trim()));
+        }
+    }
+    // Intel Macs do not report `Chip:`; inspect SPMemoryDataType for DDR type/speed.
+    if let Some(mem) = run_stdout("system_profiler", &["SPMemoryDataType"]) {
+        let mem_type = mem
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Type:").map(str::trim))
+            .filter(|s| !s.is_empty());
+        let speed = mem
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("Speed:").map(str::trim))
+            .filter(|s| !s.is_empty());
+        match (mem_type, speed) {
+            (Some(t), Some(s)) => return Some(format!("{t} · {s}")),
+            (Some(t), None) => return Some(t.to_string()),
+            _ => {}
         }
     }
     None
@@ -557,6 +628,23 @@ Ethernet Address: 11:22:33:44:55:66
         assert_eq!(
             map_macos_device_to_service(ports, "en7").as_deref(),
             Some("USB 10/100/1000 LAN")
+        );
+    }
+
+    #[test]
+    fn rejects_dns_shell_injection_and_escapes_applescript() {
+        let evil = command_for_change(&SettingChange {
+            key: SettingKey::DnsServers,
+            previous_value: "system".into(),
+            target_value: "1.1.1.1; id > /tmp/pwn #".into(),
+            network_service: "Wi-Fi".into(),
+        });
+        assert!(!evil.command_preview.contains("/tmp/pwn"));
+        assert!(evil.command_preview.contains("exit 1"));
+
+        assert_eq!(
+            escape_applescript_string(r#"foo "bar" \ baz"#),
+            r#"foo \"bar\" \\ baz"#
         );
     }
 }

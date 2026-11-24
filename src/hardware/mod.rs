@@ -164,7 +164,7 @@ pub struct TelemetryCollector {
     ram_history: VecDeque<f32>,
     gpu_history: VecDeque<f32>,
     last_sample_at: Instant,
-    nvidia_smi_ok: bool,
+    nvidia_fail_streak: u8,
     wmi_thermal_active: bool,
     sample_tick: u32,
     last_gpu_live: Option<LiveGpuMetrics>,
@@ -196,7 +196,11 @@ impl TelemetryCollector {
             ram_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             gpu_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             last_sample_at: Instant::now(),
-            nvidia_smi_ok: cfg!(target_os = "windows"),
+            nvidia_fail_streak: if cfg!(target_os = "windows") {
+                0
+            } else {
+                u8::MAX
+            },
             wmi_thermal_active: false,
             sample_tick: 0,
             last_gpu_live: None,
@@ -204,6 +208,11 @@ impl TelemetryCollector {
             last_win_ram_temp: None,
             last_thermal_source: None,
         }
+    }
+
+    /// Updates periodically refreshed static/slow hardware extras (battery, link speed, etc.).
+    pub fn set_extras(&mut self, extras: HardwareExtras) {
+        self.extras = extras;
     }
 
     /// Samples current hardware metrics and returns an immutable [`HardwareSnapshot`].
@@ -248,16 +257,31 @@ impl TelemetryCollector {
         push_bounded(&mut self.cpu_history, cpu_usage);
         push_bounded(&mut self.ram_history, ram_usage_percent);
 
-        // ponytail: sample nvidia-smi every 2 ticks (~2s); HWiNFO Shared Memory is ~0.1ms
-        // so checked every tick; WMI (LHM/ACPI) polled every 3 ticks when active or every
-        // 12 ticks when idle so opening LHM later auto-connects without restarting the app.
-        if self.nvidia_smi_ok && self.sample_tick.is_multiple_of(2) {
-            match sample_nvidia_gpu() {
-                Some(m) => self.last_gpu_live = Some(m),
-                None => self.nvidia_smi_ok = false,
-            }
-        }
+        // Sample nvidia-smi every 2 ticks when healthy, backing off to every 20 ticks on
+        // transient failures (e.g. Optimus/driver reset) instead of disabling permanently.
         if cfg!(target_os = "windows") {
+            let poll_nvidia = if self.nvidia_fail_streak < 3 {
+                self.sample_tick.is_multiple_of(2)
+            } else {
+                self.sample_tick.is_multiple_of(20)
+            };
+            if poll_nvidia {
+                match sample_nvidia_gpu() {
+                    Some(m) => {
+                        self.last_gpu_live = Some(m);
+                        self.nvidia_fail_streak = 0;
+                    }
+                    None => {
+                        self.nvidia_fail_streak = self.nvidia_fail_streak.saturating_add(1);
+                        if self.nvidia_fail_streak >= 2 {
+                            self.last_gpu_live = None;
+                        }
+                    }
+                }
+            }
+
+            // HWiNFO64 Shared Memory is in-process (~0.1ms, zero spawns); WMI PowerShell
+            // fallback is spaced to 5 ticks when active or 20 ticks when idle to avoid cold-start overhead.
             let hwinfo = sample_hwinfo_shared_mem();
             if hwinfo.0.is_some() || hwinfo.1.is_some() {
                 self.last_win_cpu_temp = hwinfo.0;
@@ -266,9 +290,9 @@ impl TelemetryCollector {
                 self.wmi_thermal_active = false;
             } else {
                 let poll_wmi = if self.wmi_thermal_active {
-                    self.sample_tick.is_multiple_of(3)
+                    self.sample_tick.is_multiple_of(5)
                 } else {
-                    self.sample_tick.is_multiple_of(12)
+                    self.sample_tick.is_multiple_of(20)
                 };
                 if poll_wmi {
                     let (c, r, src) = sample_windows_cpu_ram_temps();
@@ -646,12 +670,19 @@ pub fn parse_hwinfo_shared_mem(buf: &[u8]) -> (Option<f32>, Option<f32>) {
 fn sample_hwinfo_shared_mem() -> (Option<f32>, Option<f32>) {
     use std::ffi::c_void;
     const FILE_MAP_READ: u32 = 0x0004;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+
     unsafe extern "system" {
         fn OpenFileMappingW(
             dw_desired_access: u32,
             b_inherit_handle: i32,
             lp_name: *const u16,
         ) -> isize;
+        fn OpenMutexW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn ReleaseMutex(h_mutex: isize) -> i32;
         fn MapViewOfFile(
             h_file_mapping_object: isize,
             dw_desired_access: u32,
@@ -663,54 +694,91 @@ fn sample_hwinfo_shared_mem() -> (Option<f32>, Option<f32>) {
         fn CloseHandle(h_object: isize) -> i32;
     }
 
+    // Copies shared memory using volatile reads into a Rust-owned Vec so we never
+    // fabricate a `&[u8]` referencing cross-process mutating memory (avoiding UB).
+    unsafe fn copy_volatile_bytes(src: *const u8, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(unsafe { std::ptr::read_volatile(src.add(i)) });
+        }
+        out
+    }
+
     let name: Vec<u16> = "Global\\HWiNFO_SENS_SM2\0".encode_utf16().collect();
     let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
     if handle == 0 {
         return (None, None);
     }
-    // Map the 44-byte header first to discover total mapped size safely.
-    let hdr_ptr = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 44) };
-    if hdr_ptr.is_null() {
-        unsafe {
-            CloseHandle(handle);
+
+    // Acquire HWiNFO64's SDK mutex (`Global\HWiNFO_SM2_MUTEX`) to prevent torn reads.
+    let mutex_name: Vec<u16> = "Global\\HWiNFO_SM2_MUTEX\0".encode_utf16().collect();
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+    let mut locked = false;
+    if mutex != 0 {
+        let wait = unsafe { WaitForSingleObject(mutex, 100) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            locked = true;
+        } else {
+            unsafe {
+                CloseHandle(mutex);
+                CloseHandle(handle);
+            }
+            return (None, None);
         }
-        return (None, None);
-    }
-    let hdr = unsafe { std::slice::from_raw_parts(hdr_ptr as *const u8, 44) };
-    let total_size = if &hdr[0..4] == b"HWiS" {
-        let off = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
-        let sz = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]) as usize;
-        let cnt = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
-        off.saturating_add(sz.saturating_mul(cnt))
-            .min(4 * 1024 * 1024)
-    } else {
-        0
-    };
-    unsafe {
-        UnmapViewOfFile(hdr_ptr);
-    }
-    if total_size < 44 {
-        unsafe {
-            CloseHandle(handle);
-        }
-        return (None, None);
     }
 
-    let full_ptr = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, total_size) };
-    let res = if full_ptr.is_null() {
-        (None, None)
+    // Map the 44-byte header first to discover total mapped size safely.
+    let hdr_ptr = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 44) };
+    let total_size = if hdr_ptr.is_null() {
+        0
     } else {
-        let slice = unsafe { std::slice::from_raw_parts(full_ptr as *const u8, total_size) };
-        let parsed = parse_hwinfo_shared_mem(slice);
+        let hdr = unsafe { copy_volatile_bytes(hdr_ptr as *const u8, 44) };
         unsafe {
-            UnmapViewOfFile(full_ptr);
+            UnmapViewOfFile(hdr_ptr);
         }
-        parsed
+        if &hdr[0..4] == b"HWiS" {
+            let off = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
+            let sz = u32::from_le_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]) as usize;
+            let cnt = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
+            off.saturating_add(sz.saturating_mul(cnt))
+                .min(4 * 1024 * 1024)
+        } else {
+            0
+        }
     };
+
+    let owned_snapshot = if total_size >= 44 {
+        let full_ptr = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, total_size) };
+        if full_ptr.is_null() {
+            None
+        } else {
+            let buf = unsafe { copy_volatile_bytes(full_ptr as *const u8, total_size) };
+            unsafe {
+                UnmapViewOfFile(full_ptr);
+            }
+            Some(buf)
+        }
+    } else {
+        None
+    };
+
+    if locked {
+        unsafe {
+            ReleaseMutex(mutex);
+        }
+    }
+    if mutex != 0 {
+        unsafe {
+            CloseHandle(mutex);
+        }
+    }
     unsafe {
         CloseHandle(handle);
     }
-    res
+
+    owned_snapshot
+        .map(|buf| parse_hwinfo_shared_mem(&buf))
+        .unwrap_or((None, None))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1003,7 +1071,8 @@ pub fn is_protected_process(name: &str) -> bool {
     PROTECTED.iter().any(|&p| lower == p)
 }
 
-/// Safely terminates a non-protected user process by PID.
+/// Safely terminates a non-protected user process by PID, verifying the live
+/// process identity after refresh to prevent PID-reuse TOCTOU kills.
 pub fn terminate_process(pid: u32, name: &str) -> anyhow::Result<()> {
     if is_protected_process(name) {
         anyhow::bail!("'{name}' es un proceso crítico del sistema y está protegido.");
@@ -1014,8 +1083,17 @@ pub fn terminate_process(pid: u32, name: &str) -> anyhow::Result<()> {
     let Some(proc_ref) = sys.process(spid) else {
         anyhow::bail!("El proceso PID {pid} ya no está activo.");
     };
+    let live_name = proc_ref.name().to_string_lossy();
+    if is_protected_process(&live_name) {
+        anyhow::bail!("'{live_name}' es un proceso crítico del sistema y está protegido.");
+    }
+    if !live_name.eq_ignore_ascii_case(name) {
+        anyhow::bail!(
+            "El PID {pid} cambió de proceso ('{name}' -> '{live_name}'); operación cancelada por seguridad."
+        );
+    }
     if !proc_ref.kill() {
-        anyhow::bail!("El sistema denegó cerrar '{name}' (PID {pid}).");
+        anyhow::bail!("El sistema denegó cerrar '{live_name}' (PID {pid}).");
     }
     Ok(())
 }

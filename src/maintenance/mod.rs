@@ -66,12 +66,43 @@ pub fn list_startup_items() -> Vec<StartupItem> {
 pub fn set_startup_item_enabled(id: &str, enabled: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        toggle_macos_launch_agent(
-            id,
-            enabled,
-            &macos_agents_dir(),
-            &macos_disabled_agents_dir(),
-        )
+        let enabled_dir = macos_agents_dir();
+        let disabled_dir = macos_disabled_agents_dir();
+        let plist_enabled = enabled_dir.join(id);
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if !enabled
+            && let Some(ref u) = uid
+            && plist_enabled.exists()
+        {
+            let _ = std::process::Command::new("launchctl")
+                .args([
+                    "bootout",
+                    &format!("gui/{u}"),
+                    &plist_enabled.to_string_lossy(),
+                ])
+                .status();
+        }
+        toggle_macos_launch_agent(id, enabled, &enabled_dir, &disabled_dir)?;
+        if enabled
+            && let Some(ref u) = uid
+            && plist_enabled.exists()
+        {
+            let _ = std::process::Command::new("launchctl")
+                .args([
+                    "bootstrap",
+                    &format!("gui/{u}"),
+                    &plist_enabled.to_string_lossy(),
+                ])
+                .status();
+        }
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {

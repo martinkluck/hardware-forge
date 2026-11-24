@@ -7,11 +7,12 @@
 
 use crate::platform::{
     ExecutionPlan, ExecutionReport, HardwareExtras, PlannedCommand, PlatformKind, SettingChange,
-    SettingKey, SystemAdapter, SystemSettingsState,
+    SettingKey, SystemAdapter, SystemSettingsState, parse_valid_dns_ips,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
@@ -264,76 +265,156 @@ if ($ramSticks.Count -gt 0) {{
             });
         }
 
-        let pid = std::process::id();
-        let script_path = std::env::temp_dir().join(format!("hardware-forge-apply-{pid}.ps1"));
-        let err_path = std::env::temp_dir().join(format!("hardware-forge-apply-{pid}.err.txt"));
-        let _ = fs::remove_file(&err_path);
+        // Split user-scoped commands (e.g., HKCU GameBar) from elevated commands so
+        // non-admin accounts elevating with another admin's credentials still write
+        // HKCU keys to the real interactive user's hive.
+        let (user_cmds, elevated_cmds): (Vec<&PlannedCommand>, Vec<&PlannedCommand>) = plan
+            .commands
+            .iter()
+            .partition(|cmd| !cmd.requires_elevation);
 
-        let err_escaped = ps_escape(&err_path.to_string_lossy());
-        let mut script = String::from("$ErrorActionPreference = 'Stop'\ntry {\n");
-        for cmd in &plan.commands {
-            script.push_str("  ");
-            script.push_str(&cmd.command_preview);
-            script.push('\n');
+        let mut total_applied = 0usize;
+        let mut stdout_acc = String::new();
+        let mut stderr_acc = String::new();
+
+        if !user_cmds.is_empty() {
+            let rep = run_ps_batch(&user_cmds, false)?;
+            total_applied += rep.applied_count;
+            stdout_acc.push_str(&rep.stdout);
+            stderr_acc.push_str(&rep.stderr);
+            if !rep.succeeded {
+                return Ok(ExecutionReport {
+                    applied_count: total_applied,
+                    stdout: stdout_acc,
+                    stderr: stderr_acc,
+                    succeeded: false,
+                });
+            }
         }
-        script.push_str(&format!(
-            "}} catch {{\n  ($_ | Out-String) | Set-Content -Path '{err_escaped}' -Encoding UTF8\n  exit 1\n}}\n"
-        ));
-        fs::write(&script_path, &script)
-            .with_context(|| "No se pudo crear el script temporal PowerShell")?;
 
-        let output = if plan.requires_elevation {
-            let escaped = ps_escape(&script_path.to_string_lossy());
-            Command::new("powershell")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    &format!(
-                        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{escaped}'); exit $p.ExitCode }} catch {{ Write-Error $_.Exception.Message; exit 1223 }}"
-                    ),
-                ])
-                .output()
-                .with_context(|| "No se pudo solicitar elevación UAC en Windows")?
-        } else {
-            Command::new("powershell")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    &script_path.to_string_lossy(),
-                ])
-                .output()
-                .with_context(|| "No se pudo ejecutar PowerShell")?
-        };
-
-        let captured_err = fs::read_to_string(&err_path).unwrap_or_default();
-        let _ = fs::remove_file(&script_path);
-        let _ = fs::remove_file(&err_path);
-
-        let stderr = if !captured_err.trim().is_empty() {
-            captured_err
-        } else if output.status.code() == Some(1223) {
-            "Autorización de administrador (UAC) cancelada por el usuario.".to_string()
-        } else {
-            String::from_utf8_lossy(&output.stderr).to_string()
-        };
+        if !elevated_cmds.is_empty() {
+            let rep = run_ps_batch(&elevated_cmds, true)?;
+            total_applied += rep.applied_count;
+            stdout_acc.push_str(&rep.stdout);
+            stderr_acc.push_str(&rep.stderr);
+            if !rep.succeeded {
+                return Ok(ExecutionReport {
+                    applied_count: total_applied,
+                    stdout: stdout_acc,
+                    stderr: stderr_acc,
+                    succeeded: false,
+                });
+            }
+        }
 
         Ok(ExecutionReport {
-            applied_count: if output.status.success() {
-                plan.commands.len()
-            } else {
-                0
-            },
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr,
-            succeeded: output.status.success(),
+            applied_count: total_applied,
+            stdout: stdout_acc,
+            stderr: stderr_acc,
+            succeeded: true,
         })
     }
+}
+
+/// Runs a batch of PowerShell commands in a unique `tempfile`, checking `$LASTEXITCODE`
+/// after every command (since `$ErrorActionPreference = 'Stop'` ignores native binaries
+/// like `powercfg`) and tracking the exact count of applied commands on partial failure.
+fn run_ps_batch(commands: &[&PlannedCommand], elevated: bool) -> Result<ExecutionReport> {
+    let mut script_file = tempfile::Builder::new()
+        .prefix("hardware-forge-apply-")
+        .suffix(".ps1")
+        .tempfile()
+        .with_context(|| "No se pudo crear el script temporal PowerShell")?;
+    let err_path = tempfile::Builder::new()
+        .prefix("hardware-forge-err-")
+        .suffix(".txt")
+        .tempfile()
+        .with_context(|| "No se pudo crear archivo temporal de errores")?
+        .into_temp_path();
+    let count_path = tempfile::Builder::new()
+        .prefix("hardware-forge-cnt-")
+        .suffix(".txt")
+        .tempfile()
+        .with_context(|| "No se pudo crear archivo temporal de progreso")?
+        .into_temp_path();
+
+    let err_escaped = ps_escape(&err_path.to_string_lossy());
+    let count_escaped = ps_escape(&count_path.to_string_lossy());
+
+    let mut script = String::from("$ErrorActionPreference = 'Stop'\n$applied = 0\ntry {\n");
+    for cmd in commands {
+        script.push_str("  $global:LASTEXITCODE = 0\n  ");
+        script.push_str(&cmd.command_preview);
+        script.push_str("\n  if ($LASTEXITCODE -ne 0) { throw \"Comando falló con código de salida $LASTEXITCODE\" }\n  $applied++\n");
+    }
+    script.push_str(&format!(
+        "}} catch {{\n  ($_ | Out-String) | Set-Content -Path '{err_escaped}' -Encoding UTF8\n  $applied | Set-Content -Path '{count_escaped}' -Encoding UTF8\n  exit 1\n}}\n$applied | Set-Content -Path '{count_escaped}' -Encoding UTF8\n"
+    ));
+
+    script_file.write_all(script.as_bytes())?;
+    script_file.flush()?;
+    let script_path = script_file.into_temp_path();
+
+    let output = if elevated {
+        let escaped = ps_escape(&script_path.to_string_lossy());
+        Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &format!(
+                    "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{escaped}'); exit $p.ExitCode }} catch {{ Write-Error $_.Exception.Message; exit 1223 }}"
+                ),
+            ])
+            .output()
+            .with_context(|| "No se pudo solicitar elevación UAC en Windows")?
+    } else {
+        Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .output()
+            .with_context(|| "No se pudo ejecutar PowerShell")?
+    };
+
+    let captured_err = fs::read_to_string(&err_path).unwrap_or_default();
+    let applied_count = fs::read_to_string(&count_path)
+        .ok()
+        .and_then(|s| {
+            s.trim()
+                .trim_start_matches('\u{feff}')
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or_else(|| {
+            if output.status.success() {
+                commands.len()
+            } else {
+                0
+            }
+        });
+
+    let stderr = if !captured_err.trim().is_empty() {
+        captured_err
+    } else if output.status.code() == Some(1223) {
+        "Autorización de administrador (UAC) cancelada por el usuario.".to_string()
+    } else {
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+
+    Ok(ExecutionReport {
+        applied_count,
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr,
+        succeeded: output.status.success(),
+    })
 }
 
 /// Builds the exact PowerShell command for a single Windows setting change.
@@ -363,30 +444,26 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 key: change.key,
                 description: format!("Ajustar suspensión AC a {} min", mins),
                 command_preview: format!(
-                    "powercfg /change monitor-timeout-ac {} ; powercfg /change standby-timeout-ac {}",
-                    mins, mins
+                    "powercfg /change monitor-timeout-ac {mins} ; if ($LASTEXITCODE -ne 0) {{ throw 'powercfg monitor-timeout-ac falló' }} ; powercfg /change standby-timeout-ac {mins}"
                 ),
                 requires_elevation: true,
             }
         }
         SettingKey::DnsServers => {
-            let cmd = if change.target_value == "system" || change.target_value.is_empty() {
-                format!(
+            let cmd = match parse_valid_dns_ips(&change.target_value) {
+                Ok(ips) if ips.is_empty() => format!(
                     "Set-DnsClientServerAddress -InterfaceAlias '{}' -ResetServerAddresses ; ipconfig /flushdns | Out-Null",
                     iface
-                )
-            } else {
-                let list: Vec<String> = change
-                    .target_value
-                    .split(',')
-                    .map(|s| format!("'{}'", s.trim()))
-                    .filter(|s| s != "''")
-                    .collect();
-                format!(
-                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses ({}) ; ipconfig /flushdns | Out-Null",
-                    iface,
-                    list.join(", ")
-                )
+                ),
+                Ok(ips) => {
+                    let list: Vec<String> = ips.iter().map(|ip| format!("'{ip}'")).collect();
+                    format!(
+                        "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses ({}) ; ipconfig /flushdns | Out-Null",
+                        iface,
+                        list.join(", ")
+                    )
+                }
+                Err(_) => "throw 'Dirección IP DNS inválida en el plan de ejecución'".to_string(),
             };
             PlannedCommand {
                 key: change.key,
@@ -479,7 +556,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 key: change.key,
                 description: format!("Suspensión selectiva USB (AC) -> {}", change.target_value),
                 command_preview: format!(
-                    "powercfg /setacvalueindex SCHEME_CURRENT {SUBGROUP_USB} {SETTING_USB_SELECTIVE_SUSPEND} {val} ; powercfg /setactive SCHEME_CURRENT"
+                    "powercfg /setacvalueindex SCHEME_CURRENT {SUBGROUP_USB} {SETTING_USB_SELECTIVE_SUSPEND} {val} ; if ($LASTEXITCODE -ne 0) {{ throw 'powercfg setacvalueindex USB falló' }} ; powercfg /setactive SCHEME_CURRENT"
                 ),
                 requires_elevation: true,
             }
@@ -691,5 +768,44 @@ mod tests {
             im.command_preview,
             "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*InterruptModeration' -RegistryValue 0"
         );
+    }
+
+    #[test]
+    fn rejects_dns_injection_payload_in_command_builder() {
+        let evil = command_for_change(&SettingChange {
+            key: SettingKey::DnsServers,
+            previous_value: "system".into(),
+            target_value: "1.1.1.1'); calc.exe; #".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert!(!evil.command_preview.contains("calc.exe"));
+        assert!(evil.command_preview.starts_with("throw "));
+
+        let valid = command_for_change(&SettingChange {
+            key: SettingKey::DnsServers,
+            previous_value: "system".into(),
+            target_value: "1.1.1.1, 8.8.8.8".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert!(valid.command_preview.contains("('1.1.1.1', '8.8.8.8')"));
+    }
+
+    #[test]
+    fn marks_game_mode_as_user_scoped_and_power_as_elevated() {
+        let gm = command_for_change(&SettingChange {
+            key: SettingKey::GameMode,
+            previous_value: "disabled".into(),
+            target_value: "enabled".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert!(!gm.requires_elevation);
+
+        let pm = command_for_change(&SettingChange {
+            key: SettingKey::PowerMode,
+            previous_value: "balanced".into(),
+            target_value: "high_performance".into(),
+            network_service: "Ethernet 2".into(),
+        });
+        assert!(pm.requires_elevation);
     }
 }

@@ -374,10 +374,12 @@ pub fn apply_nvme_health_log(report: &mut DiskSmartReport, log: &[u8]) {
 
 /// Parses standard 512-byte ATA SMART attribute data (`READ_ATTRIBUTES`) and
 /// optional 512-byte threshold data (`READ_THRESHOLDS`) into `report`.
+/// `predict_failure` comes from `IOCTL_STORAGE_PREDICT_FAILURE` (bytes 0..4).
 pub fn apply_ata_smart_tables(
     report: &mut DiskSmartReport,
     attr_buf: &[u8],
     thresh_buf: Option<&[u8]>,
+    predict_failure: bool,
 ) {
     if attr_buf.len() < 362 {
         return;
@@ -495,13 +497,14 @@ pub fn apply_ata_smart_tables(
             _ => {}
         }
 
+        let temp_signed = (raw_bytes[0] as i8) as i32;
         let attr_status = if breach
             || (id == 0xC6 && (raw_u64 & 0xFFFF_FFFF) > 0)
-            || (matches!(id, 0xC2 | 0xBE) && (raw_bytes[0] as i32) >= 65)
+            || (matches!(id, 0xC2 | 0xBE) && temp_signed >= 65)
         {
             HealthStatus::Fail
         } else if (matches!(id, 0x05 | 0xC5) && (raw_u64 & 0xFFFF_FFFF) > 0)
-            || (matches!(id, 0xC2 | 0xBE) && (raw_bytes[0] as i32) >= 55)
+            || (matches!(id, 0xC2 | 0xBE) && temp_signed >= 55)
         {
             HealthStatus::Warn
         } else {
@@ -511,7 +514,7 @@ pub fn apply_ata_smart_tables(
         let raw_display = match id {
             0x09 => format_hours(raw_u64 & 0xFFFF_FFFF),
             0x0C => format!("{} encendidos", raw_u64 & 0xFFFF_FFFF),
-            0xC2 | 0xBE => format!("{} °C", raw_bytes[0]),
+            0xC2 | 0xBE => format!("{temp_signed} °C"),
             0xF1 => writes_gb
                 .map(format_data_volume_gb)
                 .unwrap_or_else(|| raw_u64.to_string()),
@@ -537,7 +540,8 @@ pub fn apply_ata_smart_tables(
         return;
     }
 
-    let health_status = if any_threshold_breach || uncorrectable > 0 {
+    let prev_os_status = report.health_status;
+    let ata_status = if predict_failure || any_threshold_breach || uncorrectable > 0 {
         HealthStatus::Fail
     } else if reallocated > 0 || pending > 0 || ssd_health_pct.is_some_and(|p| p < 70) {
         HealthStatus::Warn
@@ -545,13 +549,30 @@ pub fn apply_ata_smart_tables(
         HealthStatus::Pass
     };
 
-    let computed_pct = ssd_health_pct.or_else(|| {
-        let penalty = (reallocated.min(50) * 2 + pending.min(25) * 4 + uncorrectable.min(20) * 5)
-            .min(100) as u8;
-        Some(100u8.saturating_sub(penalty))
-    });
+    // Never silently downgrade an OS-reported failure (`Unhealthy` -> `Fail`) or
+    // degrade an OS warning when ATA thresholds were not read (non-elevated path).
+    let health_status = match (prev_os_status, ata_status) {
+        (HealthStatus::Fail, _) | (_, HealthStatus::Fail) => HealthStatus::Fail,
+        (HealthStatus::Warn, _) if thresh_buf.is_none() => HealthStatus::Warn,
+        (_, HealthStatus::Warn) => HealthStatus::Warn,
+        _ => HealthStatus::Pass,
+    };
 
-    report.deep_smart_read = true;
+    let computed_pct = if predict_failure || health_status == HealthStatus::Fail {
+        Some(ssd_health_pct.unwrap_or(10).min(20))
+    } else {
+        ssd_health_pct.or_else(|| {
+            let penalty = (reallocated.min(50) * 2
+                + pending.min(25) * 4
+                + uncorrectable.min(20) * 5)
+                .min(100) as u8;
+            Some(100u8.saturating_sub(penalty))
+        })
+    };
+
+    // Only mark as full deep read when thresholds were also retrieved (elevated)
+    // so non-elevated ATA drives keep the "Leer SMART completo (Admin)" option visible.
+    report.deep_smart_read = thresh_buf.is_some();
     report.temperature_c = temp_c;
     report.power_on_hours = poh;
     report.power_cycles = cycles;
@@ -564,20 +585,24 @@ pub fn apply_ata_smart_tables(
     report.uncorrectable_sectors = Some(uncorrectable);
     report.health_percent = computed_pct;
     report.health_status = health_status;
-    report.health_label = match computed_pct {
-        Some(pct) => format!(
-            "{} · {pct}%",
-            match health_status {
-                HealthStatus::Pass => "Bueno",
-                HealthStatus::Warn => "Riesgo",
-                HealthStatus::Fail => "Malo",
-            }
-        ),
-        None => match health_status {
-            HealthStatus::Pass => "Bueno".into(),
-            HealthStatus::Warn => "Riesgo".into(),
-            HealthStatus::Fail => "Malo".into(),
-        },
+    report.health_label = if predict_failure {
+        "Malo · Falla predicha (SMART)".into()
+    } else {
+        match computed_pct {
+            Some(pct) => format!(
+                "{} · {pct}%",
+                match health_status {
+                    HealthStatus::Pass => "Bueno",
+                    HealthStatus::Warn => "Riesgo",
+                    HealthStatus::Fail => "Malo",
+                }
+            ),
+            None => match health_status {
+                HealthStatus::Pass => "Bueno".into(),
+                HealthStatus::Warn => "Riesgo".into(),
+                HealthStatus::Fail => "Malo".into(),
+            },
+        }
     };
     report.attributes = attrs;
 }
@@ -880,9 +905,12 @@ ConvertTo-Json -InputObject @($items) -Compress
 
     pub fn scan_windows_disks_elevated() -> Result<Vec<DiskSmartReport>> {
         let exe = std::env::current_exe().context("No se pudo resolver el ejecutable actual")?;
-        let out_path =
-            std::env::temp_dir().join(format!("hardware-forge-smart-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&out_path);
+        let out_path = tempfile::Builder::new()
+            .prefix("hardware-forge-smart-")
+            .suffix(".json")
+            .tempfile()
+            .context("No se pudo crear archivo temporal para lectura SMART")?
+            .into_temp_path();
 
         let exe_esc = exe.to_string_lossy().replace('\'', "''");
         let out_esc = out_path.to_string_lossy().replace('\'', "''");
@@ -904,7 +932,6 @@ ConvertTo-Json -InputObject @($items) -Compress
         }
 
         let raw = std::fs::read_to_string(&out_path)?;
-        let _ = std::fs::remove_file(&out_path);
         let parsed: Vec<DiskSmartReport> =
             serde_json::from_str(&raw).context("Respuesta JSON inválida desde el lector SMART")?;
         Ok(parsed)
@@ -938,8 +965,13 @@ ConvertTo-Json -InputObject @($items) -Compress
             apply_nvme_health_log(report, &log);
             return;
         }
-        if let Some((attrs, thresh)) = read_ata_smart_ioctl(report.index) {
-            apply_ata_smart_tables(report, &attrs, thresh.as_ref().map(|t| t.as_slice()));
+        if let Some((attrs, thresh, predict_failure)) = read_ata_smart_ioctl(report.index) {
+            apply_ata_smart_tables(
+                report,
+                &attrs,
+                thresh.as_ref().map(|t| t.as_slice()),
+                predict_failure,
+            );
             if report.temperature_c.is_none() {
                 report.temperature_c = read_storage_temp_ioctl(report.index);
             }
@@ -1027,15 +1059,13 @@ ConvertTo-Json -InputObject @($items) -Compress
     }
 
     /// Queries ATA SMART Attributes (and Thresholds when elevated).
-    /// 1) When elevated: `SMART_RCV_DRIVE_DATA` reads both attributes (`0xD0`) and thresholds (`0xD1`).
-    /// 2) Without admin: `IOCTL_STORAGE_PREDICT_FAILURE` with `access = 0` reads the full 512-byte
-    ///    ATA SMART attribute table with zero UAC prompt!
-    fn read_ata_smart_ioctl(index: u32) -> Option<([u8; 512], Option<[u8; 512]>)> {
+    /// Returns `(attributes_512, optional_thresholds_512, predict_failure_flag)`.
+    fn read_ata_smart_ioctl(index: u32) -> Option<([u8; 512], Option<[u8; 512]>, bool)> {
         if let Some(guard) = open_physical_drive(index, GENERIC_READ | GENERIC_WRITE)
             && let Some(attrs) = ata_smart_subcommand(guard.0, index as u8, 0xD0)
         {
             let thresh = ata_smart_subcommand(guard.0, index as u8, 0xD1);
-            return Some((attrs, thresh));
+            return Some((attrs, thresh, false));
         }
         let guard = open_physical_drive(index, 0)?;
         let mut out_buf = [0u8; 516];
@@ -1055,9 +1085,11 @@ ConvertTo-Json -InputObject @($items) -Compress
         if ok == 0 || (returned as usize) < 4 + 362 {
             return None;
         }
+        let predict_failure =
+            u32::from_le_bytes([out_buf[0], out_buf[1], out_buf[2], out_buf[3]]) != 0;
         let mut attrs = [0u8; 512];
         attrs.copy_from_slice(&out_buf[4..516]);
-        Some((attrs, None))
+        Some((attrs, None, predict_failure))
     }
 
     fn ata_smart_subcommand(handle: isize, drive_num: u8, feature: u8) -> Option<[u8; 512]> {
@@ -1101,6 +1133,10 @@ ConvertTo-Json -InputObject @($items) -Compress
         if ok == 0 || (returned as usize) < 16 + 362 {
             return None;
         }
+        // SENDCMDOUTPARAMS.DriverStatus: [4] bDriverError, [5] bIDEError must be 0.
+        if out_buf[4] != 0 || out_buf[5] != 0 {
+            return None;
+        }
         let mut data = [0u8; 512];
         data.copy_from_slice(&out_buf[16..528]);
         Some(data)
@@ -1108,12 +1144,34 @@ ConvertTo-Json -InputObject @($items) -Compress
 }
 
 // ============================================================================
-// macOS Disk SMART Implementation (diskutil + optional smartctl -j)
+// macOS Disk SMART Implementation (diskutil)
 // ============================================================================
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
     use std::process::Command;
+
+    fn parse_diskutil_size_gb(raw: &str) -> f64 {
+        // Format: "500.3 GB (500277792768 Bytes) (exactly ...)"
+        if let Some(start) = raw.find('(')
+            && let Some(end) = raw[start + 1..].find(" Bytes")
+            && let Ok(bytes) = raw[start + 1..start + 1 + end].trim().parse::<u64>()
+        {
+            return bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        }
+        let mut parts = raw.split_whitespace();
+        if let (Some(num), Some(unit)) = (parts.next(), parts.next())
+            && let Ok(val) = num.parse::<f64>()
+        {
+            return match unit.to_ascii_uppercase().as_str() {
+                "TB" => val * 1000.0,
+                "GB" => val,
+                "MB" => val / 1024.0,
+                _ => 0.0,
+            };
+        }
+        0.0
+    }
 
     pub fn scan_macos_disks() -> Vec<DiskSmartReport> {
         let Ok(list_out) = Command::new("diskutil").args(["list", "physical"]).output() else {
@@ -1148,7 +1206,9 @@ mod macos_impl {
             };
             let protocol = field("Protocol:");
             let smart = field("SMART Status:");
-            let status = if smart.eq_ignore_ascii_case("Verified") {
+            let size_gb = parse_diskutil_size_gb(&field("Disk Size:"));
+            let not_supported = smart.eq_ignore_ascii_case("Not Supported");
+            let status = if smart.eq_ignore_ascii_case("Verified") || not_supported {
                 HealthStatus::Pass
             } else if smart.eq_ignore_ascii_case("Failing") {
                 HealthStatus::Fail
@@ -1171,20 +1231,24 @@ mod macos_impl {
                 } else {
                     "Disk".into()
                 },
-                size_gb: 0.0,
+                size_gb,
                 drive_letters: vec![dev.to_string()],
                 rotation_rpm: None,
                 os_health: if smart.is_empty() {
                     "N/D".into()
                 } else {
-                    smart
+                    smart.clone()
                 },
                 health_status: status,
-                health_percent: (status == HealthStatus::Pass).then_some(100),
-                health_label: match status {
-                    HealthStatus::Pass => "Bueno (SMART Verified)".into(),
-                    HealthStatus::Warn => "Sin datos SMART".into(),
-                    HealthStatus::Fail => "Malo (SMART Failing)".into(),
+                health_percent: (status == HealthStatus::Pass && !not_supported).then_some(100),
+                health_label: if not_supported {
+                    "SMART no soportado (USB/Externo)".into()
+                } else {
+                    match status {
+                        HealthStatus::Pass => "Bueno (SMART Verified)".into(),
+                        HealthStatus::Warn => "Sin datos SMART".into(),
+                        HealthStatus::Fail => "Malo (SMART Failing)".into(),
+                    }
                 },
                 temperature_c: None,
                 extra_temps_c: Vec::new(),
@@ -1199,7 +1263,7 @@ mod macos_impl {
                 reallocated_sectors: None,
                 pending_sectors: None,
                 uncorrectable_sectors: None,
-                deep_smart_read: status == HealthStatus::Pass,
+                deep_smart_read: smart.eq_ignore_ascii_case("Verified"),
                 attributes: Vec::new(),
             });
         }
@@ -1284,11 +1348,37 @@ mod tests {
 
         let mut rep = blank_report();
         rep.interface = "SATA".into();
-        apply_ata_smart_tables(&mut rep, &attrs, None);
-        assert!(rep.deep_smart_read);
+        apply_ata_smart_tables(&mut rep, &attrs, None, false);
+        assert!(!rep.deep_smart_read);
         assert_eq!(rep.temperature_c, Some(36));
         assert_eq!(rep.pending_sectors, Some(2));
         assert_eq!(rep.health_status, HealthStatus::Warn);
         assert_eq!(rep.attributes.len(), 2);
+    }
+
+    #[test]
+    fn ata_smart_preserves_os_failure_predict_failure_and_signed_temp() {
+        let mut attrs = [0u8; 512];
+        // Entry 0: Temp 0xC2 = 0xFF (-1°C sentinel, must NOT trigger >=65°C Fail)
+        attrs[2] = 0xC2;
+        attrs[5] = 100;
+        attrs[6] = 100;
+        attrs[7] = 0xFF;
+
+        // Case 1: OS already flagged Unhealthy (Fail) — non-elevated ATA read without
+        // thresholds must NEVER downgrade it to Pass.
+        let mut rep_os_fail = blank_report();
+        rep_os_fail.interface = "SATA".into();
+        rep_os_fail.health_status = HealthStatus::Fail;
+        apply_ata_smart_tables(&mut rep_os_fail, &attrs, None, false);
+        assert_eq!(rep_os_fail.health_status, HealthStatus::Fail);
+        assert_eq!(rep_os_fail.attributes[0].status, HealthStatus::Pass);
+
+        // Case 2: IOCTL_STORAGE_PREDICT_FAILURE reports predict_failure = true.
+        let mut rep_pred = blank_report();
+        rep_pred.interface = "SATA".into();
+        apply_ata_smart_tables(&mut rep_pred, &attrs, None, true);
+        assert_eq!(rep_pred.health_status, HealthStatus::Fail);
+        assert!(rep_pred.health_label.contains("Falla predicha"));
     }
 }

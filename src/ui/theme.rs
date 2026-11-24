@@ -35,12 +35,38 @@ pub const ACCENT_CYAN_BG: u32 = 0x0E3A46;
 /// Hover tint for primary button.
 pub const ACCENT_CYAN_HOVER: u32 = 0x145060;
 
+/// Neutral technical chart series accents (distinct from PASS/WARN/FAIL health states).
+pub const SERIES_RAM: u32 = 0x38BDF8;
+pub const SERIES_GPU: u32 = 0xA78BFA;
+
 /// Semantic PASS / Optimal green.
 pub const STATUS_PASS: u32 = 0x10B981;
 /// Semantic WARN / Attention amber.
 pub const STATUS_WARN: u32 = 0xF59E0B;
 /// Semantic FAIL / Critical coral.
 pub const STATUS_FAIL: u32 = 0xEF4444;
+
+/// Semantic color for RAM usage percentage (neutral series under 80%, warn >=80%, fail >=90%).
+pub fn ram_usage_color(percent: f32) -> u32 {
+    if percent >= 90.0 {
+        STATUS_FAIL
+    } else if percent >= 80.0 {
+        STATUS_WARN
+    } else {
+        SERIES_RAM
+    }
+}
+
+/// Semantic color for GPU temperature (neutral series under 75°C, warn >=75°C, fail >=85°C).
+pub fn gpu_temp_color(temp_c: f32) -> u32 {
+    if temp_c >= 85.0 {
+        STATUS_FAIL
+    } else if temp_c >= 75.0 {
+        STATUS_WARN
+    } else {
+        SERIES_GPU
+    }
+}
 
 /// Maps a [`HealthStatus`] to its semantic foreground color.
 pub fn status_color(status: HealthStatus) -> Rgba {

@@ -2,10 +2,11 @@
 //!
 //! Probes major public DNS providers (Cloudflare, Google, Quad9, AdGuard,
 //! OpenDNS) in parallel using real RFC 1035 UDP/53 DNS `A` queries (with
-//! TCP/443 fallback if UDP/53 is blocked by a firewall) and ranks them by
-//! average response latency so the user can apply the fastest resolver in one click.
+//! real RFC 1035 TCP/53 DNS fallback if UDP/53 is blocked) and validates both
+//! transaction ID and `RCODE == 0` so blocked resolvers are never recommended.
 
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -84,6 +85,15 @@ pub fn build_dns_a_query(tx_id: u16, domain: &str) -> Vec<u8> {
     pkt
 }
 
+/// Validates an RFC 1035 DNS response header: minimum 12 bytes, matching `tx_id`,
+/// `QR == 1` (response bit set), and `RCODE == 0` (NOERROR, rejecting REFUSED/SERVFAIL).
+pub fn is_valid_dns_response(buf: &[u8], tx_id: u16) -> bool {
+    buf.len() >= 12
+        && u16::from_be_bytes([buf[0], buf[1]]) == tx_id
+        && (buf[2] & 0x80) != 0
+        && (buf[3] & 0x0F) == 0
+}
+
 /// Sends a real UDP/53 DNS query to `addr` and returns round-trip time in ms.
 fn probe_dns_udp(addr: SocketAddr, tx_id: u16, domain: &str) -> Option<f64> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -97,9 +107,34 @@ fn probe_dns_udp(addr: SocketAddr, tx_id: u16, domain: &str) -> Option<f64> {
     let mut buf = [0u8; 512];
     let t = Instant::now();
     socket.send_to(&query, addr).ok()?;
-    let (len, _) = socket.recv_from(&mut buf).ok()?;
-    // Verify valid DNS header matching our transaction ID and QR=1 (response).
-    if len >= 12 && u16::from_be_bytes([buf[0], buf[1]]) == tx_id && (buf[2] & 0x80) != 0 {
+    let (len, from_addr) = socket.recv_from(&mut buf).ok()?;
+    if from_addr.ip() == addr.ip() && is_valid_dns_response(&buf[..len], tx_id) {
+        Some(t.elapsed().as_secs_f64() * 1000.0)
+    } else {
+        None
+    }
+}
+
+/// Sends a real RFC 1035 TCP/53 DNS query (2-byte length prefix) as fallback when
+/// UDP/53 is filtered, verifying `RCODE == 0` so non-DNS ports are never mistaken for DNS.
+fn probe_dns_tcp53(addr: SocketAddr, tx_id: u16, domain: &str) -> Option<f64> {
+    let query = build_dns_a_query(tx_id, domain);
+    let len_prefix = (query.len() as u16).to_be_bytes();
+    let t = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+    stream.write_all(&len_prefix).ok()?;
+    stream.write_all(&query).ok()?;
+    let mut resp_len_buf = [0u8; 2];
+    stream.read_exact(&mut resp_len_buf).ok()?;
+    let resp_len = u16::from_be_bytes(resp_len_buf) as usize;
+    if !(12..=4096).contains(&resp_len) {
+        return None;
+    }
+    let mut resp = vec![0u8; resp_len];
+    stream.read_exact(&mut resp).ok()?;
+    if is_valid_dns_response(&resp, tx_id) {
         Some(t.elapsed().as_secs_f64() * 1000.0)
     } else {
         None
@@ -107,8 +142,8 @@ fn probe_dns_udp(addr: SocketAddr, tx_id: u16, domain: &str) -> Option<f64> {
 }
 
 /// Benchmarks all [`PROVIDERS`] concurrently (3 real UDP/53 DNS queries each,
-/// falling back to TCP/443 if UDP/53 is blocked) and returns them sorted from
-/// fastest to slowest (unreachable providers last).
+/// falling back to real TCP/53 DNS if UDP/53 is blocked) and returns them sorted
+/// from fastest to slowest (unreachable providers last).
 pub fn run_dns_benchmark() -> Vec<DnsProviderResult> {
     const DOMAINS: [&str; 3] = ["cloudflare.com", "github.com", "google.com"];
     let mut handles = Vec::with_capacity(PROVIDERS.len());
@@ -116,17 +151,13 @@ pub fn run_dns_benchmark() -> Vec<DnsProviderResult> {
         handles.push(thread::spawn(move || {
             let ip: IpAddr = spec.primary_ip.parse().expect("valid dns ip");
             let dns_addr = SocketAddr::new(ip, 53);
-            let tcp_addr = SocketAddr::new(ip, 443);
             let mut times = Vec::with_capacity(3);
             for (q_idx, domain) in DOMAINS.iter().enumerate() {
                 let tx_id = 0x4800u16 + ((p_idx as u16) << 4) + q_idx as u16;
-                if let Some(ms) = probe_dns_udp(dns_addr, tx_id, domain) {
+                if let Some(ms) = probe_dns_udp(dns_addr, tx_id, domain)
+                    .or_else(|| probe_dns_tcp53(dns_addr, tx_id, domain))
+                {
                     times.push(ms);
-                } else {
-                    let t = Instant::now();
-                    if TcpStream::connect_timeout(&tcp_addr, Duration::from_millis(1200)).is_ok() {
-                        times.push(t.elapsed().as_secs_f64() * 1000.0);
-                    }
                 }
             }
             let avg_ms = if times.is_empty() {
@@ -207,5 +238,29 @@ mod tests {
         assert_eq!(&pkt[24..27], b"com");
         assert_eq!(pkt[27], 0); // root terminator
         assert_eq!(&pkt[28..32], &[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    }
+
+    #[test]
+    fn dns_response_validator_rejects_refused_servfail_and_bad_txid() {
+        let mut ok_resp = [0u8; 12];
+        ok_resp[0..2].copy_from_slice(&0x4801u16.to_be_bytes());
+        ok_resp[2] = 0x81; // QR=1, RD=1
+        ok_resp[3] = 0x80; // RA=1, RCODE=0 (NOERROR)
+        assert!(is_valid_dns_response(&ok_resp, 0x4801));
+        assert!(!is_valid_dns_response(&ok_resp, 0x9999));
+
+        let mut refused = ok_resp;
+        refused[3] = 0x85; // RCODE=5 (REFUSED)
+        assert!(!is_valid_dns_response(&refused, 0x4801));
+
+        let mut servfail = ok_resp;
+        servfail[3] = 0x82; // RCODE=2 (SERVFAIL)
+        assert!(!is_valid_dns_response(&servfail, 0x4801));
+
+        let mut query_only = ok_resp;
+        query_only[2] = 0x01; // QR=0
+        assert!(!is_valid_dns_response(&query_only, 0x4801));
+
+        assert!(!is_valid_dns_response(&ok_resp[..8], 0x4801));
     }
 }

@@ -8,11 +8,11 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::io::Write;
 
 /// Repository slug hosting HardwareForge releases.
 pub const REPO_SLUG: &str = "martinkluck/hardware-forge";
@@ -182,21 +182,47 @@ pub fn download_and_install(info: &UpdateInfo, token: &str) -> Result<()> {
     // 3. Verify SHA-256 before touching the filesystem.
     verify_sha256(&bytes, &expected_hash)?;
 
-    // 4. Write to temp file and atomically replace current executable.
-    let temp_bin =
-        std::env::temp_dir().join(format!("hardware-forge-update-{}.bin", std::process::id()));
-    fs::write(&temp_bin, &bytes)?;
+    // 4. Write to a unique temp file and atomically replace current executable.
+    let mut temp_bin = tempfile::Builder::new()
+        .prefix("hardware-forge-update-")
+        .suffix(".bin")
+        .tempfile()
+        .context("No se pudo crear archivo temporal para actualización")?;
+    temp_bin.write_all(&bytes)?;
+    temp_bin.flush()?;
+    let temp_path = temp_bin.into_temp_path();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp_bin, fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755))?;
     }
 
-    self_replace::self_replace(&temp_bin).context("No se pudo reemplazar el ejecutable actual")?;
-    let _ = fs::remove_file(&temp_bin);
+    self_replace::self_replace(&temp_path).context("No se pudo reemplazar el ejecutable actual")?;
+    drop(temp_path);
+
+    // 5. On macOS, re-sign the `.app` bundle ad-hoc so `_CodeSignature` stays valid
+    //    for Apple Silicon AMFI/Gatekeeper when relaunching with `open -n`.
+    #[cfg(target_os = "macos")]
+    resign_macos_app_bundle_if_applicable();
 
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn resign_macos_app_bundle_if_applicable() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(bundle) = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+    {
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(bundle)
+            .status();
+    }
 }
 
 /// Returns `true` when `candidate_tag` (with or without leading `v`) is strictly
@@ -208,11 +234,17 @@ pub fn is_newer_version(current_version: &str, candidate_tag: &str) -> Result<bo
 }
 
 /// Extracts the hex SHA-256 digest for `filename` from a `SHA256SUMS.txt` file.
+/// Ignores blank lines and `#` comments, and supports filenames containing spaces.
 pub fn extract_checksum(manifest: &str, filename: &str) -> Option<String> {
     for line in manifest.lines() {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let name = rest.trim_start().trim_start_matches('*');
         if name == filename {
             return Some(hash.to_ascii_lowercase());
         }
@@ -236,14 +268,6 @@ pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
 fn build_client() -> Result<Client> {
     Client::builder()
         .user_agent(format!("HardwareForge/{CURRENT_VERSION}"))
-        .default_headers({
-            let mut h = reqwest::header::HeaderMap::new();
-            h.insert(
-                USER_AGENT,
-                format!("HardwareForge/{CURRENT_VERSION}").parse()?,
-            );
-            h
-        })
         .build()
         .context("No se pudo inicializar cliente HTTP")
 }
@@ -263,9 +287,15 @@ mod tests {
     fn extracts_and_verifies_sha256() {
         let payload = b"hardware-forge-binary";
         let digest = hex::encode(Sha256::digest(payload));
-        let manifest = format!("{digest}  hardware-forge-macos-arm64\n0000  other-file\n");
+        let manifest = format!(
+            "\n# Release checksums\n\n{digest}  *hardware-forge-macos-arm64\n0000  other file with spaces.exe\n"
+        );
         let found = extract_checksum(&manifest, "hardware-forge-macos-arm64").unwrap();
         assert_eq!(found, digest);
+        assert_eq!(
+            extract_checksum(&manifest, "other file with spaces.exe").as_deref(),
+            Some("0000")
+        );
         assert!(verify_sha256(payload, &found).is_ok());
         assert!(verify_sha256(b"tampered", &found).is_err());
     }

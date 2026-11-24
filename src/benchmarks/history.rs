@@ -38,12 +38,24 @@ impl BenchmarkHistory {
             .join("benchmark-history.json")
     }
 
-    /// Loads history from `path` (or returns empty history if missing/corrupt).
+    /// Loads history from `path` (logging corruption if the file exists but cannot be parsed).
     pub fn load_from(path: &PathBuf) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        if !path.exists() {
+            return Self::default();
+        }
+        match fs::read_to_string(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).map_err(anyhow::Error::from))
+        {
+            Ok(hist) => hist,
+            Err(err) => {
+                eprintln!(
+                    "[HardwareForge] Historial de benchmarks corrupto o ilegible ({}): {err}",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
     }
 
     /// Loads history from the default app data directory.

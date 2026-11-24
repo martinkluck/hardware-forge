@@ -5,7 +5,7 @@
 //! always revert their machine to its exact prior state.
 
 use crate::platform::{
-    ExecutionPlan, ExecutionReport, SettingChange, SettingKey, SystemAdapter, SystemSettingsState,
+    ExecutionReport, SettingChange, SettingKey, SystemAdapter, SystemSettingsState,
 };
 use crate::profiles::ProfileKind;
 use anyhow::{Context, Result};
@@ -59,24 +59,25 @@ impl Optimizer {
         let mut items = Vec::new();
         for entry in fs::read_dir(&self.snapshots_dir)? {
             let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
-                && let Ok(content) = fs::read_to_string(&path)
-                && let Ok(snap) = serde_json::from_str::<ConfigSnapshot>(&content)
-            {
-                items.push(snap);
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                match fs::read_to_string(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|content| {
+                        serde_json::from_str::<ConfigSnapshot>(&content)
+                            .map_err(anyhow::Error::from)
+                    }) {
+                    Ok(snap) => items.push(snap),
+                    Err(err) => {
+                        eprintln!(
+                            "[HardwareForge] Snapshot corrupto o ilegible ({}): {err}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
         items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         Ok(items)
-    }
-
-    /// Builds a preview [`ExecutionPlan`] without mutating the OS.
-    pub fn preview_plan(
-        &self,
-        adapter: &dyn SystemAdapter,
-        changes: &[SettingChange],
-    ) -> ExecutionPlan {
-        adapter.build_apply_plan(changes)
     }
 
     /// Saves a rollback snapshot and applies `changes` via `adapter`.
@@ -91,7 +92,7 @@ impl Optimizer {
             .with_context(|| "No se pudo crear el directorio de snapshots")?;
 
         let now = Utc::now();
-        let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S"), profile.slug());
+        let id = format!("{}-{}", now.format("%Y%m%d-%H%M%S-%3f"), profile.slug());
         let snapshot = ConfigSnapshot {
             id: id.clone(),
             created_at: now,
@@ -114,10 +115,11 @@ impl Optimizer {
                 return Err(err);
             }
         };
-        if !report.succeeded
-            && report.applied_count == 0
-            && report.stderr.to_ascii_lowercase().contains("cancelada")
-        {
+        let lower_err = report.stderr.to_ascii_lowercase();
+        let was_canceled = lower_err.contains("cancelada")
+            || lower_err.contains("user canceled")
+            || lower_err.contains("(-128)");
+        if !report.succeeded && report.applied_count == 0 && was_canceled {
             let _ = fs::remove_file(&snapshot_path);
         }
         Ok((snapshot, report))
@@ -134,7 +136,7 @@ impl Optimizer {
             .with_context(|| "No se pudo crear el directorio de snapshots")?;
 
         let now = Utc::now();
-        let id = format!("{}-manual", now.format("%Y%m%d-%H%M%S"));
+        let id = format!("{}-manual", now.format("%Y%m%d-%H%M%S-%3f"));
         let all_keys = vec![
             SettingKey::PowerMode,
             SettingKey::AcSleepMinutes,

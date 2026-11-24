@@ -14,6 +14,31 @@ pub mod windows;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+/// Parses a comma-separated list of DNS IP addresses, rejecting any non-IP token.
+/// Returns `Ok(Vec::new())` for `"system"` or empty strings (meaning DHCP / OS default).
+pub fn parse_valid_dns_ips(raw: &str) -> Result<Vec<IpAddr>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        return Ok(Vec::new());
+    }
+    let mut ips = Vec::new();
+    for token in trimmed.split(',') {
+        let part = token.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let ip: IpAddr = part
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Dirección IP DNS inválida: '{part}'"))?;
+        ips.push(ip);
+    }
+    if ips.is_empty() {
+        anyhow::bail!("Lista de servidores DNS vacía");
+    }
+    Ok(ips)
+}
 
 /// Operating system family targeted by HardwareForge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

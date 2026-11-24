@@ -4,7 +4,8 @@
 //! **Desarrollador**, or **Gamer**) into concrete, auditable OS setting targets
 //! and compares them against the live [`SystemSettingsState`].
 
-use crate::platform::{SettingChange, SettingKey, SystemSettingsState};
+use crate::platform::{SettingChange, SettingKey, SystemSettingsState, parse_valid_dns_ips};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Target usage profile supported by HardwareForge.
@@ -62,6 +63,59 @@ impl Default for CustomProfileSettings {
 }
 
 impl CustomProfileSettings {
+    /// Validates every field of a custom profile (critical when importing untrusted JSON).
+    pub fn validate(&self) -> Result<()> {
+        const ALLOWED_POWER: [&str; 3] = ["low_power", "balanced", "high_performance"];
+        const ALLOWED_TOGGLE: [&str; 2] = ["enabled", "disabled"];
+        const ALLOWED_LATENCY: [&str; 2] = ["default", "optimized"];
+        const ALLOWED_PRIO: [&str; 2] = ["balanced", "foreground"];
+
+        if !ALLOWED_POWER.contains(&self.power_mode.as_str()) {
+            bail!("power_mode inválido: '{}'", self.power_mode);
+        }
+        if self.ac_sleep_minutes > 1440 {
+            bail!(
+                "ac_sleep_minutes fuera de rango (0..=1440): {}",
+                self.ac_sleep_minutes
+            );
+        }
+        parse_valid_dns_ips(&self.dns_servers)?;
+        if !ALLOWED_TOGGLE.contains(&self.network_power_saving.as_str()) {
+            bail!(
+                "network_power_saving inválido: '{}'",
+                self.network_power_saving
+            );
+        }
+        if !ALLOWED_LATENCY.contains(&self.network_low_latency.as_str()) {
+            bail!(
+                "network_low_latency inválido: '{}'",
+                self.network_low_latency
+            );
+        }
+        if !ALLOWED_TOGGLE.contains(&self.game_mode.as_str()) {
+            bail!("game_mode inválido: '{}'", self.game_mode);
+        }
+        if !ALLOWED_PRIO.contains(&self.foreground_priority.as_str()) {
+            bail!(
+                "foreground_priority inválido: '{}'",
+                self.foreground_priority
+            );
+        }
+        if !ALLOWED_TOGGLE.contains(&self.usb_selective_suspend.as_str()) {
+            bail!(
+                "usb_selective_suspend inválido: '{}'",
+                self.usb_selective_suspend
+            );
+        }
+        if !ALLOWED_TOGGLE.contains(&self.gpu_hardware_scheduling.as_str()) {
+            bail!(
+                "gpu_hardware_scheduling inválido: '{}'",
+                self.gpu_hardware_scheduling
+            );
+        }
+        Ok(())
+    }
+
     /// Cycles a setting through sensible presets when clicked in the Custom editor.
     pub fn cycle_setting(&mut self, key: SettingKey) {
         match key {
@@ -249,9 +303,9 @@ pub fn evaluate_profile_with_custom(
     custom: &CustomProfileSettings,
     current: &SystemSettingsState,
 ) -> Vec<Recommendation> {
-    if profile == ProfileKind::Custom {
-        let sleep_str = custom.ac_sleep_minutes.to_string();
-        let custom_specs: Vec<(SettingKey, &str, ImpactLevel, &str)> = vec![
+    let sleep_str = custom.ac_sleep_minutes.to_string();
+    let specs: [(SettingKey, &str, ImpactLevel, &str); 9] = match profile {
+        ProfileKind::Custom => [
             (
                 SettingKey::PowerMode,
                 &custom.power_mode,
@@ -306,31 +360,8 @@ pub fn evaluate_profile_with_custom(
                 ImpactLevel::Medium,
                 "Programación de GPU acelerada por hardware (HAGS en Windows).",
             ),
-        ];
-        return custom_specs
-            .into_iter()
-            .map(|(key, target, impact, rationale)| {
-                let current_value = current.value_of(key);
-                let normalized_cur = normalize(&current_value);
-                let already_optimal =
-                    normalized_cur == "n/a" || normalized_cur == normalize(target);
-                Recommendation {
-                    key,
-                    category: key.category().to_string(),
-                    title: key.title().to_string(),
-                    current_value,
-                    recommended_value: target.to_string(),
-                    impact,
-                    rationale: rationale.to_string(),
-                    already_optimal,
-                }
-            })
-            .collect();
-    }
-
-    let specs: Vec<(SettingKey, &str, ImpactLevel, &str)> = match profile {
-        ProfileKind::Custom => unreachable!(),
-        ProfileKind::LightOffice => vec![
+        ],
+        ProfileKind::LightOffice => [
             (
                 SettingKey::PowerMode,
                 "balanced",
@@ -386,7 +417,7 @@ pub fn evaluate_profile_with_custom(
                 "Descarga el scheduler gráfico a la GPU dedicada cuando está soportado.",
             ),
         ],
-        ProfileKind::HeavyOffice => vec![
+        ProfileKind::HeavyOffice => [
             (
                 SettingKey::PowerMode,
                 "high_performance",
@@ -442,7 +473,7 @@ pub fn evaluate_profile_with_custom(
                 "Mantiene aceleración de interfaz y gráficos pesados gestionada por la GPU.",
             ),
         ],
-        ProfileKind::Developer => vec![
+        ProfileKind::Developer => [
             (
                 SettingKey::PowerMode,
                 "high_performance",
@@ -498,7 +529,7 @@ pub fn evaluate_profile_with_custom(
                 "Mantiene HAGS activo para aceleración fluida del IDE y emuladores.",
             ),
         ],
-        ProfileKind::Gamer => vec![
+        ProfileKind::Gamer => [
             (
                 SettingKey::PowerMode,
                 "high_performance",
@@ -633,5 +664,39 @@ mod tests {
         // Only DNS differs from Light Office defaults.
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].key, SettingKey::DnsServers);
+    }
+
+    #[test]
+    fn custom_profile_validation_blocks_dns_injection_and_invalid_enums() {
+        let mut ok = CustomProfileSettings::default();
+        assert!(ok.validate().is_ok());
+        ok.dns_servers = "system".into();
+        assert!(ok.validate().is_ok());
+        ok.dns_servers = "2606:4700:4700::1111, 1.1.1.1".into();
+        assert!(ok.validate().is_ok());
+
+        for payload in [
+            "1.1.1.1; rm -rf / #",
+            "1.1.1.1'); Start-Process calc; #",
+            "not-an-ip",
+        ] {
+            let bad = CustomProfileSettings {
+                dns_servers: payload.into(),
+                ..Default::default()
+            };
+            assert!(bad.validate().is_err(), "payload should fail: {payload}");
+        }
+
+        let bad_power = CustomProfileSettings {
+            power_mode: "turbo_evil".into(),
+            ..Default::default()
+        };
+        assert!(bad_power.validate().is_err());
+
+        let bad_sleep = CustomProfileSettings {
+            ac_sleep_minutes: 9999,
+            ..Default::default()
+        };
+        assert!(bad_sleep.validate().is_err());
     }
 }

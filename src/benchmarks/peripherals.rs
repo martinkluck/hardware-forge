@@ -8,11 +8,8 @@
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
 use std::time::{Duration, Instant};
-
-static TONE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Target speaker/headphone channel for stereo audio verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,31 +73,36 @@ pub fn build_stereo_wav(channel: AudioChannel) -> Vec<u8> {
 /// Plays a short stereo verification tone on `channel` asynchronously.
 pub fn play_test_tone(channel: AudioChannel) -> Result<()> {
     let wav = build_stereo_wav(channel);
-    let seq = TONE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "hardware-forge-tone-{:?}-{}-{seq}.wav",
-        channel,
-        std::process::id()
-    ));
-    fs::write(&path, wav).context("No se pudo escribir el tono WAV temporal")?;
+    let mut temp_file = tempfile::Builder::new()
+        .prefix("hardware-forge-tone-")
+        .suffix(".wav")
+        .tempfile()
+        .context("No se pudo crear el tono WAV temporal")?;
+    temp_file
+        .write_all(&wav)
+        .context("No se pudo escribir el tono WAV temporal")?;
+    temp_file.flush()?;
+    let temp_path = temp_file.into_temp_path();
 
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
-            let _ = std::process::Command::new("afplay").arg(&path).status();
+            let _ = std::process::Command::new("afplay")
+                .arg(&temp_path)
+                .status();
         }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let escaped = path.to_string_lossy().replace('\'', "''");
+            let escaped = temp_path.to_string_lossy().replace('\'', "''");
             let script = format!("(New-Object System.Media.SoundPlayer '{escaped}').PlaySync()");
             let _ = std::process::Command::new("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .status();
         }
-        let _ = fs::remove_file(&path);
+        drop(temp_path);
     });
     Ok(())
 }

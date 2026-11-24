@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -414,15 +414,6 @@ where
     }
 }
 
-/// RAII guard that guarantees the temporary benchmark file is deleted on drop.
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// Computes the starting offset inside `buf` that is aligned to a 4096-byte boundary.
 fn aligned_offset_4k(buf: &[u8]) -> usize {
     const ALIGN: usize = 4096;
@@ -469,11 +460,29 @@ where
     F: Fn(u8, &str),
 {
     let start = Instant::now();
-    let path = std::env::temp_dir().join(format!(
-        "hardware-forge-disk-bench-{}.tmp",
-        std::process::id()
-    ));
-    let _guard = TempFileGuard(path.clone());
+    let temp_path = match tempfile::Builder::new()
+        .prefix("hardware-forge-disk-bench-")
+        .suffix(".tmp")
+        .tempfile()
+    {
+        Ok(f) => f.into_temp_path(),
+        Err(err) => {
+            return TestResult {
+                kind: TestKind::DiskIo,
+                status: HealthStatus::Fail,
+                primary_metric: "Error I/O".into(),
+                details: format!("No se pudo crear archivo temporal: {err}"),
+                what_was_tested: vec![format!(
+                    "Creación de archivo temporal seguro para prueba de {size_mb} MB."
+                )],
+                why_verdict: format!("Error creando archivo temporal: {err}"),
+                suggested_action: "Verificá espacio libre y permisos en TEMP.".into(),
+                numeric_score: None,
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+    };
+    let path = temp_path.to_path_buf();
 
     on_progress(15, &format!("Escritura secuencial ({size_mb} MB)..."));
     let block = vec![0x5Au8; 1024 * 1024]; // 1 MB chunk
@@ -567,7 +576,8 @@ where
         }
     };
 
-    // 4 KB random reads (512 samples, uncached when supported)
+    // 4 KB random reads (512 samples, uncached when supported; fallback to buffered File::open
+    // if physical sector size rejects 4K direct reads, while propagating real I/O errors as Fail).
     on_progress(80, "Lectura aleatoria 4K (IOPS)...");
     let rand_start = Instant::now();
     let samples = 512u64;
@@ -575,11 +585,13 @@ where
     let small_align_off = aligned_offset_4k(&raw_small_buf);
     let small_buf = &mut raw_small_buf[small_align_off..small_align_off + 4096];
     let max_offset = ((size_mb.max(1) as u64) * 1024 * 1024).saturating_sub(4096);
-    if let Ok(mut file) = open_direct_read(&path) {
+
+    let mut run_random_4k = |mut file: File| -> std::io::Result<u64> {
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut completed = 0u64;
         for _ in 0..samples {
             if cancel.load(Ordering::Relaxed) {
-                return cancelled_result(TestKind::DiskIo, start);
+                return Ok(completed);
             }
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let offset = if max_offset > 0 {
@@ -587,11 +599,51 @@ where
             } else {
                 0
             };
-            let _ = file.seek(SeekFrom::Start(offset));
-            let _ = file.read_exact(small_buf);
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(small_buf)?;
+            completed += 1;
         }
+        Ok(completed)
+    };
+
+    let rand_result = open_direct_read(&path)
+        .and_then(&mut run_random_4k)
+        .or_else(|_| File::open(&path).and_then(&mut run_random_4k));
+
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled_result(TestKind::DiskIo, start);
     }
-    let iops = samples as f64 / rand_start.elapsed().as_secs_f64().max(0.001);
+
+    let completed_samples = match rand_result {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            return TestResult {
+                kind: TestKind::DiskIo,
+                status: HealthStatus::Fail,
+                primary_metric: "Error 4K".into(),
+                details: "0 lecturas aleatorias 4K completadas.".into(),
+                what_was_tested: vec!["Lectura aleatoria 4K (512 muestras).".into()],
+                why_verdict: "No se pudo completar ninguna lectura aleatoria 4K.".into(),
+                suggested_action: "Verificá la salud SMART del disco y el espacio temporal.".into(),
+                numeric_score: None,
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+        Err(err) => {
+            return TestResult {
+                kind: TestKind::DiskIo,
+                status: HealthStatus::Fail,
+                primary_metric: "Error 4K".into(),
+                details: format!("Fallo en lectura aleatoria 4K: {err}"),
+                what_was_tested: vec!["Lectura aleatoria 4K (512 muestras).".into()],
+                why_verdict: format!("Error de lectura aleatoria 4K en disco: {err}"),
+                suggested_action: "Hacé backup y revisá salud SMART del volumen.".into(),
+                numeric_score: None,
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+    };
+    let iops = completed_samples as f64 / rand_start.elapsed().as_secs_f64().max(0.001);
     on_progress(100, "Finalizado");
 
     let (status, why_verdict, suggested_action) = if write_mb_s < 80.0 || read_mb_s < 100.0 {
@@ -664,7 +716,7 @@ where
                 return cancelled_result(TestKind::NetworkLatency, start);
             }
             done += 1;
-            let pct = 15 + ((done * 80) / total_probes) as u8;
+            let pct = 15 + ((done * 65) / total_probes) as u8;
             on_progress(pct, &format!("Probe TCP {done}/{total_probes} -> {label}"));
 
             let probe_start = Instant::now();
@@ -675,9 +727,8 @@ where
         }
     }
 
-    on_progress(100, "Finalizado");
-
     if samples_ms.is_empty() {
+        on_progress(100, "Finalizado");
         return TestResult {
             kind: TestKind::NetworkLatency,
             status: HealthStatus::Fail,
@@ -736,6 +787,7 @@ where
     }
     stop_load.store(true, Ordering::Relaxed);
     let _ = load_handle.join();
+    on_progress(100, "Finalizado");
 
     let avg_ms = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
     let loaded_avg_ms = if loaded_samples.is_empty() {
@@ -865,45 +917,47 @@ where
     let (status, why_verdict, suggested_action) = if nan_detected {
         (
             HealthStatus::Fail,
-            "Se detectó un valor NaN/Infinito durante la transformación matricial FP32.".into(),
+            "Se detectó un valor NaN/Infinito durante la transformación matricial FP32 (fallback CPU).".into(),
             "Revisá estabilidad térmica, drivers de video y perfil de energía.".into(),
         )
     } else if mverts_s < warn_floor {
         (
             HealthStatus::Warn,
             format!(
-                "Throughput vectorial {mverts_s:.1} Mverts/s por debajo del piso esperado ({warn_floor:.1} Mverts/s)."
+                "No se inicializó contexto GPU hardware (Vulkan/Metal); fallback CPU sostuvo {mverts_s:.1} Mverts/s (por debajo de {warn_floor:.1} Mverts/s)."
             ),
-            "Verificá si el equipo está en modo ahorro energético o con alta carga de GPU/CPU."
+            "Verificá drivers Vulkan/Metal para ejecutar el stress real sobre la GPU dedicada."
                 .into(),
         )
     } else {
         (
-            HealthStatus::Pass,
+            HealthStatus::Warn,
             format!(
-                "{mverts_s:.1} Mverts/s sostenidos sin errores FP32 (umbral >= {warn_floor:.1} Mverts/s)."
+                "No se pudo inicializar contexto GPU hardware (Vulkan/Metal); se ejecutó cómputo vectorial FP32 en CPU como respaldo ({mverts_s:.1} Mverts/s, 0 errores FP32)."
             ),
-            "Sin acciones necesarias: el pipeline de cómputo vectorial/3D responde de forma estable."
-                .into(),
+            "Actualizá drivers Vulkan/Metal o revisá si el equipo corre sin aceleración 3D.".into(),
         )
     };
 
     TestResult {
         kind: TestKind::GpuThroughput,
         status,
-        primary_metric: format!("{mverts_s:.1} Mverts/s"),
+        primary_metric: format!("Fallback CPU · {mverts_s:.1} Mverts/s"),
         details: format!(
-            "{} vértices 4x4 procesados en {} ms · 0 errores FP32.",
+            "Sin contexto GPU Vulkan/Metal · {} vértices 4x4 en CPU ({} ms) · 0 errores FP32.",
             processed_verts,
             start.elapsed().as_millis()
         ),
         what_was_tested: vec![
-            format!("{total_batches} lotes de 4096 vértices (multiplicación matricial 4x4 FP32)."),
+            "Intento de inicialización de GPU hardware (Vulkan / Metal): no disponible.".into(),
+            format!(
+                "Respaldo CPU: {total_batches} lotes de 4096 vértices (multiplicación matricial 4x4 FP32)."
+            ),
             "Verificación de estabilidad numérica (0 NaN / Infinito).".into(),
         ],
         why_verdict,
         suggested_action,
-        numeric_score: Some(mverts_s),
+        numeric_score: None,
         duration_ms: start.elapsed().as_millis(),
     }
 }

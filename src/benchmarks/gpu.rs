@@ -112,57 +112,73 @@ where
         StressMode::BurnIn => Duration::from_secs(12),
     };
 
-    let run_phase =
-        |enc: &mut gpu::CommandEncoder, phase_idx: u8, base_pct: u8| -> Option<(u64, f64)> {
-            let p_start = Instant::now();
-            let mut dispatches = 0u64;
-            while p_start.elapsed() < phase_dur {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                enc.start();
-                {
-                    let mut pass = enc.compute("gpu-fma-stress");
-                    let mut pc = pass.with(&pipeline);
-                    pc.bind(
-                        0,
-                        &StressBindings {
-                            out_buf: buffer.into(),
-                        },
-                    );
-                    // Batch 4 dispatches per submit to saturate high-end GPUs while staying responsive.
-                    for _ in 0..4 {
-                        pc.dispatch([WORKGROUPS, 1, 1]);
-                    }
-                }
-                let sp = ctx.submit(enc);
-                if !ctx.wait_for(&sp, 5000) {
-                    break;
-                }
-                dispatches += 4;
-                let frac = (p_start.elapsed().as_secs_f64() / phase_dur.as_secs_f64()).min(1.0);
-                let pct = base_pct + (frac * 42.0) as u8;
-                on_progress(
-                    pct.min(95),
-                    &format!(
-                        "Fase {phase_idx}/2 · {} ({} dispatches FP32)...",
-                        dev.device_name, dispatches
-                    ),
-                );
+    enum PhaseOutcome {
+        Completed { dispatches: u64, secs: f64 },
+        TimedOut { dispatches: u64 },
+        Cancelled,
+    }
+
+    let run_phase = |enc: &mut gpu::CommandEncoder, phase_idx: u8, base_pct: u8| -> PhaseOutcome {
+        let p_start = Instant::now();
+        let mut dispatches = 0u64;
+        while p_start.elapsed() < phase_dur {
+            if cancel.load(Ordering::Relaxed) {
+                return PhaseOutcome::Cancelled;
             }
-            Some((dispatches, p_start.elapsed().as_secs_f64().max(0.001)))
-        };
+            enc.start();
+            {
+                let mut pass = enc.compute("gpu-fma-stress");
+                let mut pc = pass.with(&pipeline);
+                pc.bind(
+                    0,
+                    &StressBindings {
+                        out_buf: buffer.into(),
+                    },
+                );
+                // Batch 4 dispatches per submit to saturate high-end GPUs while staying responsive.
+                for _ in 0..4 {
+                    pc.dispatch([WORKGROUPS, 1, 1]);
+                }
+            }
+            let sp = ctx.submit(enc);
+            if !ctx.wait_for(&sp, 5000) {
+                return PhaseOutcome::TimedOut { dispatches };
+            }
+            dispatches += 4;
+            let frac = (p_start.elapsed().as_secs_f64() / phase_dur.as_secs_f64()).min(1.0);
+            let pct = base_pct + (frac * 42.0) as u8;
+            on_progress(
+                pct.min(95),
+                &format!(
+                    "Fase {phase_idx}/2 · {} ({} dispatches FP32)...",
+                    dev.device_name, dispatches
+                ),
+            );
+        }
+        PhaseOutcome::Completed {
+            dispatches,
+            secs: p_start.elapsed().as_secs_f64().max(0.001),
+        }
+    };
 
     let phase1 = run_phase(&mut encoder, 1, 10);
-    let phase2 = if phase1.is_some() && !cancel.load(Ordering::Relaxed) {
-        run_phase(&mut encoder, 2, 52)
-    } else {
-        None
+    let phase2 = match phase1 {
+        PhaseOutcome::Completed { .. } if !cancel.load(Ordering::Relaxed) => {
+            run_phase(&mut encoder, 2, 52)
+        }
+        PhaseOutcome::TimedOut { dispatches } => PhaseOutcome::TimedOut { dispatches },
+        _ => PhaseOutcome::Cancelled,
     };
 
     // Verify a sample of GPU output floats for NaN / Infinity before tearing down.
     let mut nan_found = false;
-    if phase1.is_some() && phase2.is_some() {
+    if matches!(
+        (&phase1, &phase2),
+        (
+            PhaseOutcome::Completed { .. },
+            PhaseOutcome::Completed { .. }
+        )
+    ) {
         ctx.sync_buffer(buffer);
         let ptr = buffer.data() as *const f32;
         if !ptr.is_null() {
@@ -174,19 +190,91 @@ where
     ctx.destroy_command_encoder(&mut encoder);
     ctx.destroy_buffer(buffer);
     ctx.destroy_compute_pipeline(&mut pipeline);
+    drop(shader);
 
-    let (Some((d1, s1)), Some((d2, s2))) = (phase1, phase2) else {
-        return Some(crate::benchmarks::cancelled_result_pub(
-            TestKind::GpuThroughput,
-            start,
-        ));
+    let (d1, s1, d2, s2, timed_out) = match (phase1, phase2) {
+        (PhaseOutcome::Cancelled, _) | (_, PhaseOutcome::Cancelled) => {
+            return Some(crate::benchmarks::cancelled_result_pub(
+                TestKind::GpuThroughput,
+                start,
+            ));
+        }
+        (PhaseOutcome::TimedOut { dispatches }, _) | (_, PhaseOutcome::TimedOut { dispatches }) => {
+            (dispatches, 5.0, 0, 0.0, true)
+        }
+        (
+            PhaseOutcome::Completed {
+                dispatches: d1,
+                secs: s1,
+            },
+            PhaseOutcome::Completed {
+                dispatches: d2,
+                secs: s2,
+            },
+        ) => (d1, s1, d2, s2, false),
     };
 
     on_progress(100, "Finalizado");
 
-    let gflops_1 = (d1 as f64 * FLOPS_PER_DISPATCH / 1e9) / s1;
-    let gflops_2 = (d2 as f64 * FLOPS_PER_DISPATCH / 1e9) / s2;
-    let total_gflops = ((d1 + d2) as f64 * FLOPS_PER_DISPATCH / 1e9) / (s1 + s2);
+    Some(build_gpu_stress_result(
+        &dev.device_name,
+        &dev.driver_name,
+        d1,
+        s1,
+        d2,
+        s2,
+        nan_found,
+        timed_out,
+        start.elapsed().as_millis(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_gpu_stress_result(
+    device_name: &str,
+    driver_name: &str,
+    d1: u64,
+    s1: f64,
+    d2: u64,
+    s2: f64,
+    nan_found: bool,
+    timed_out: bool,
+    duration_ms: u128,
+) -> TestResult {
+    if timed_out || d1 == 0 || d2 == 0 {
+        let reason = if timed_out {
+            format!(
+                "La GPU {device_name} excedió el timeout de 5 s esperando un dispatch compute (posible hang o TDR del driver)."
+            )
+        } else {
+            format!(
+                "La GPU {device_name} completó 0 dispatches efectivos (fase 1: {d1}, fase 2: {d2})."
+            )
+        };
+        return TestResult {
+            kind: TestKind::GpuThroughput,
+            status: HealthStatus::Fail,
+            primary_metric: if timed_out {
+                "Timeout GPU".into()
+            } else {
+                "0 dispatches".into()
+            },
+            details: format!("{device_name} ({driver_name}) · {reason}"),
+            what_was_tested: vec![format!(
+                "Compute Shader WGSL real en GPU {device_name} (driver {driver_name})."
+            )],
+            why_verdict: reason,
+            suggested_action:
+                "Actualizá drivers de video, revisá temperaturas/alimentación PCIe y desactivá overclocks inestables."
+                    .into(),
+            numeric_score: None,
+            duration_ms,
+        };
+    }
+
+    let gflops_1 = (d1 as f64 * FLOPS_PER_DISPATCH / 1e9) / s1.max(0.001);
+    let gflops_2 = (d2 as f64 * FLOPS_PER_DISPATCH / 1e9) / s2.max(0.001);
+    let total_gflops = ((d1 + d2) as f64 * FLOPS_PER_DISPATCH / 1e9) / (s1 + s2).max(0.001);
     let drift_pct = if gflops_1 > 0.001 {
         ((gflops_1 - gflops_2) / gflops_1) * 100.0
     } else {
@@ -209,8 +297,7 @@ where
         (
             HealthStatus::Warn,
             format!(
-                "La GPU {} redujo su throughput {:.1}% en la fase 2 ({:.0} -> {:.0} GFLOPS), posible thermal throttling.",
-                dev.device_name, drift_pct, gflops_1, gflops_2
+                "La GPU {device_name} redujo su throughput {drift_pct:.1}% en la fase 2 ({gflops_1:.0} -> {gflops_2:.0} GFLOPS), posible thermal throttling."
             ),
             "Verificá curva de ventiladores, flujo de aire del gabinete y temperaturas de GPU."
                 .into(),
@@ -219,8 +306,7 @@ where
         (
             HealthStatus::Pass,
             format!(
-                "{} sostuvo {metric_str} reales por compute shader ({} dispatches) con variación {:.1}% y 0 errores FP32.",
-                dev.device_name,
+                "{device_name} sostuvo {metric_str} reales por compute shader ({} dispatches) con variación {:.1}% y 0 errores FP32.",
                 d1 + d2,
                 drift_pct.abs()
             ),
@@ -228,24 +314,19 @@ where
         )
     };
 
-    Some(TestResult {
+    TestResult {
         kind: TestKind::GpuThroughput,
         status,
         primary_metric: metric_str,
         details: format!(
-            "{} ({}) · Variación {:.1}% · 0 errores FP32.",
-            dev.device_name,
-            dev.driver_name,
-            drift_pct.abs()
+            "{device_name} ({driver_name}) · Variación {:.1}% · {} errores FP32.",
+            drift_pct.abs(),
+            if nan_found { ">=1" } else { "0" }
         ),
         what_was_tested: vec![
+            format!("Compute Shader WGSL real en GPU {device_name} (driver {driver_name})."),
             format!(
-                "Compute Shader WGSL real en GPU {} (driver {}).",
-                dev.device_name, dev.driver_name
-            ),
-            format!(
-                "Fase 1: {:.0} GFLOPS ({d1} dispatches) vs Fase 2: {:.0} GFLOPS ({d2} dispatches).",
-                gflops_1, gflops_2
+                "Fase 1: {gflops_1:.0} GFLOPS ({d1} dispatches) vs Fase 2: {gflops_2:.0} GFLOPS ({d2} dispatches)."
             ),
             "Lectura y verificación de integridad FP32 en buffer compartido (0 NaN / Infinito)."
                 .into(),
@@ -253,6 +334,32 @@ where
         why_verdict,
         suggested_action,
         numeric_score: Some(total_gflops),
-        duration_ms: start.elapsed().as_millis(),
-    })
+        duration_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_stress_fails_on_timeout_zero_dispatches_and_nan() {
+        let timed_out = build_gpu_stress_result("RTX", "drv", 0, 5.0, 0, 0.0, false, true, 5000);
+        assert_eq!(timed_out.status, HealthStatus::Fail);
+        assert!(timed_out.numeric_score.is_none());
+
+        let zero_d = build_gpu_stress_result("RTX", "drv", 0, 2.0, 0, 2.0, false, false, 4000);
+        assert_eq!(zero_d.status, HealthStatus::Fail);
+
+        let nan_res = build_gpu_stress_result("RTX", "drv", 100, 2.0, 100, 2.0, true, false, 4000);
+        assert_eq!(nan_res.status, HealthStatus::Fail);
+
+        let throttled =
+            build_gpu_stress_result("RTX", "drv", 200, 2.0, 100, 2.0, false, false, 4000);
+        assert_eq!(throttled.status, HealthStatus::Warn);
+
+        let healthy = build_gpu_stress_result("RTX", "drv", 200, 2.0, 196, 2.0, false, false, 4000);
+        assert_eq!(healthy.status, HealthStatus::Pass);
+        assert!(healthy.numeric_score.unwrap() > 100.0);
+    }
 }
