@@ -82,7 +82,6 @@ impl HardwareForgeApp {
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
                             .gap(px(10.))
                             .child(
                                 div()
@@ -110,51 +109,6 @@ impl HardwareForgeApp {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("paste-pat-btn")
-                                    .px(px(14.))
-                                    .py(px(8.))
-                                    .rounded(px(6.))
-                                    .cursor_pointer()
-                                    .bg(rgb(theme::BG_CONTROL))
-                                    .border_1()
-                                    .border_color(rgb(theme::BORDER_HAIRLINE))
-                                    .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.paste_update_token_from_clipboard(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child("Pegar PAT desde portapapeles"),
-                                    ),
-                            )
-                            .when(self.config.github_token.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .id("clear-pat-btn")
-                                        .px(px(12.))
-                                        .py(px(8.))
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .bg(rgb(theme::BG_CONTROL))
-                                        .border_1()
-                                        .border_color(rgb(theme::BORDER_HAIRLINE))
-                                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_local_update_token(cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(theme::TEXT_MUTED))
-                                                .child("Quitar PAT local"),
-                                        ),
-                                )
-                            })
                             .when(available.is_some(), |el| {
                                 el.child(
                                     div()
