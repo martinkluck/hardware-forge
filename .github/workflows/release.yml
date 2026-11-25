@@ -102,6 +102,8 @@ jobs:
           key: release-macos-universal
 
       - name: Build and package macOS .dmg installers (arm64 & x86_64)
+        env:
+          HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -186,6 +188,8 @@ jobs:
 
       - name: Build release binary
         shell: pwsh
+        env:
+          HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
         run: |
           if (Get-Command lld-link -ErrorAction SilentlyContinue) {
             $env:RUSTFLAGS = "-C linker=lld-link"

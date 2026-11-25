@@ -100,8 +100,10 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Resolves the effective GitHub token: user config overrides runtime env var.
-    /// Never embeds a compile-time PAT inside distributed release binaries.
+    /// Resolves the effective GitHub token:
+    /// 1. User `config.json` (`github_token`)
+    /// 2. Runtime `HARDWAREFORGE_UPDATE_TOKEN` environment variable
+    /// 3. Compile-time `HARDWAREFORGE_UPDATE_TOKEN` injected by private CI release builds
     pub fn effective_update_token(&self) -> Option<String> {
         self.github_token
             .clone()
@@ -111,6 +113,12 @@ impl AppConfig {
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                option_env!("HARDWAREFORGE_UPDATE_TOKEN")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
             })
     }
 }

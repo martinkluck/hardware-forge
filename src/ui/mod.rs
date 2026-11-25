@@ -1329,6 +1329,57 @@ impl HardwareForgeApp {
         cx.notify();
     }
 
+    pub(super) fn paste_update_token_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let pasted = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(token) = pasted else {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.update_status =
+                    Some("El portapapeles está vacío o no contiene texto.".into());
+            }
+            cx.notify();
+            return;
+        };
+        if !(token.starts_with("github_pat_") || token.starts_with("ghp_")) {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.update_status = Some(
+                    "El texto copiado no parece un GitHub PAT válido (debe iniciar con 'github_pat_' o 'ghp_').".into(),
+                );
+            }
+            cx.notify();
+            return;
+        }
+        self.config.github_token = Some(token);
+        match self.config.save() {
+            Ok(()) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.update_status = Some(
+                        "Token guardado en config.json. Verificando actualizaciones...".into(),
+                    );
+                }
+                self.trigger_update_check(cx);
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.update_status = Some(format!("No se pudo guardar config.json: {err}"));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn clear_local_update_token(&mut self, cx: &mut Context<Self>) {
+        self.config.github_token = None;
+        let _ = self.config.save();
+        if let Ok(mut guard) = self.bridge.lock() {
+            guard.update_status = Some("Token local eliminado de config.json.".into());
+        }
+        cx.notify();
+    }
+
     fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
         let token = self.config.effective_update_token();
         let bridge = self.bridge.clone();
