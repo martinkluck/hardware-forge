@@ -30,7 +30,9 @@ use crate::benchmarks::peripherals::{self, AudioChannel, MousePollingTracker};
 use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
 use crate::hardware::smart::{self, DiskSmartReport};
-use crate::hardware::{self, HardwareSnapshot, SensorBackend, TelemetryCollector};
+use crate::hardware::{
+    self, HardwareSnapshot, SensorBackend, SessionPeaks, TelemetryCollector, TelemetryCsvRecorder,
+};
 use crate::i18n::{self, Locale};
 use crate::maintenance::{
     self, StartupItem, SystemRepairAction, SystemRepairResult, TempCacheTarget,
@@ -48,6 +50,7 @@ actions!(hardware_forge, [Quit]);
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -111,10 +114,20 @@ enum TelemetryDetail {
     Gpu,
 }
 
+/// Control messages sent from the GPUI thread to the 1 Hz background telemetry thread.
+enum TelemetryCommand {
+    ResetPeaks,
+    StartRecording { locale: Locale },
+    StopRecording { locale: Locale },
+}
+
 /// Shared state bridged between background worker threads and the GPUI main view.
 #[derive(Clone, Default)]
 struct AsyncBridge {
     latest_hardware: Option<HardwareSnapshot>,
+    session_peaks: SessionPeaks,
+    recording_active: bool,
+    recording_samples: u64,
     system_state: Option<SystemSettingsState>,
     system_loading: bool,
     applying_changes: bool,
@@ -228,6 +241,7 @@ pub struct HardwareForgeApp {
     bridge: SharedBridge,
     cached_bridge: Arc<AsyncBridge>,
     cached_version: u64,
+    telemetry_tx: Sender<TelemetryCommand>,
     cancel_flag: Arc<AtomicBool>,
 }
 
@@ -258,23 +272,121 @@ impl HardwareForgeApp {
         // 1. Background OS settings read (never blocks window startup on Windows/macOS).
         spawn_system_state_refresh(Arc::clone(&adapter), Arc::clone(&optimizer), bridge.clone());
 
-        // 2. Dedicated 1 Hz hardware telemetry thread (refreshes slow extras like battery/link every 30s).
+        // 2. Dedicated 1 Hz hardware telemetry thread (refreshes slow extras like battery/link every 30s
+        //    and handles session peaks + live CSV recording off the UI thread).
         let tel_bridge = bridge.clone();
         let tel_adapter = Arc::clone(&adapter);
+        let (telemetry_tx, telemetry_rx) = mpsc::channel::<TelemetryCommand>();
         thread::spawn(move || {
             let extras = tel_adapter.read_hardware_extras();
             let mut collector = TelemetryCollector::new(extras);
+            let mut peaks = SessionPeaks::default();
+            let mut recorder: Option<TelemetryCsvRecorder> = None;
+            let mut recording_locale = Locale::Es;
             let mut tick = 0u32;
+            let mut next_sample_at = Instant::now();
+
             loop {
-                tick = tick.wrapping_add(1);
-                if tick.is_multiple_of(30) {
-                    collector.set_extras(tel_adapter.read_hardware_extras());
+                if Instant::now() >= next_sample_at {
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(30) {
+                        collector.set_extras(tel_adapter.read_hardware_extras());
+                    }
+                    let snap = collector.sample();
+                    peaks.update(&snap);
+
+                    let mut rec_err: Option<String> = None;
+                    if let Some(rec) = recorder.as_mut()
+                        && let Err(err) = rec.record(&snap)
+                    {
+                        rec_err = Some(err.to_string());
+                        recorder = None;
+                    }
+
+                    if let Ok(mut guard) = tel_bridge.lock() {
+                        guard.latest_hardware = Some(snap);
+                        guard.session_peaks = peaks.clone();
+                        guard.recording_active = recorder.is_some();
+                        guard.recording_samples = recorder
+                            .as_ref()
+                            .map_or(0, TelemetryCsvRecorder::samples_written);
+                        if let Some(err) = rec_err {
+                            guard.banner_message = Some((
+                                dashboard::format_recording_error(recording_locale, &err),
+                                true,
+                            ));
+                        }
+                    }
+                    next_sample_at = Instant::now() + Duration::from_secs(1);
                 }
-                let snap = collector.sample();
-                if let Ok(mut guard) = tel_bridge.lock() {
-                    guard.latest_hardware = Some(snap);
+
+                let wait = next_sample_at.saturating_duration_since(Instant::now());
+                match telemetry_rx.recv_timeout(wait) {
+                    Ok(TelemetryCommand::ResetPeaks) => {
+                        peaks.reset();
+                        if let Ok(mut guard) = tel_bridge.lock() {
+                            guard.session_peaks = peaks.clone();
+                        }
+                    }
+                    Ok(TelemetryCommand::StartRecording { locale }) => {
+                        if recorder.is_none() {
+                            recording_locale = locale;
+                            match TelemetryCsvRecorder::start_default() {
+                                Ok(rec) => {
+                                    recorder = Some(rec);
+                                    if let Ok(mut guard) = tel_bridge.lock() {
+                                        guard.recording_active = true;
+                                        guard.recording_samples = 0;
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(mut guard) = tel_bridge.lock() {
+                                        guard.recording_active = false;
+                                        guard.recording_samples = 0;
+                                        guard.banner_message = Some((
+                                            dashboard::format_recording_error(
+                                                locale,
+                                                &err.to_string(),
+                                            ),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(TelemetryCommand::StopRecording { locale }) => {
+                        if let Some(rec) = recorder.take() {
+                            let samples = rec.samples_written();
+                            let res = rec.finish();
+                            if let Ok(mut guard) = tel_bridge.lock() {
+                                guard.recording_active = false;
+                                guard.recording_samples = 0;
+                                match res {
+                                    Ok(path) => {
+                                        guard.banner_message = Some((
+                                            dashboard::format_recording_saved(
+                                                locale, &path, samples,
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        guard.banner_message = Some((
+                                            dashboard::format_recording_error(
+                                                locale,
+                                                &err.to_string(),
+                                            ),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                thread::sleep(Duration::from_secs(1));
             }
         });
 
@@ -364,8 +476,30 @@ impl HardwareForgeApp {
             bridge,
             cached_bridge,
             cached_version,
+            telemetry_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn reset_session_peaks(&mut self, cx: &mut Context<Self>) {
+        let _ = self.telemetry_tx.send(TelemetryCommand::ResetPeaks);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_csv_recording(&mut self, cx: &mut Context<Self>) {
+        let locale = self.locale();
+        let active = self
+            .bridge
+            .lock()
+            .map(|g| g.recording_active)
+            .unwrap_or(false);
+        let cmd = if active {
+            TelemetryCommand::StopRecording { locale }
+        } else {
+            TelemetryCommand::StartRecording { locale }
+        };
+        let _ = self.telemetry_tx.send(cmd);
+        cx.notify();
     }
 
     pub(super) fn locale(&self) -> Locale {
@@ -1624,6 +1758,9 @@ impl Render for HardwareForgeApp {
             ActiveTab::Dashboard => self
                 .render_dashboard(
                     &b.latest_hardware,
+                    &b.session_peaks,
+                    b.recording_active,
+                    b.recording_samples,
                     &b.installed_sensor_app,
                     b.sensor_backend_busy,
                     cx,

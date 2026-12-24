@@ -4,7 +4,10 @@
 //! without blocking the GPUI render loop, maintaining bounded ring buffers for
 //! smooth real-time sparklines.
 
+pub mod recorder;
 pub mod smart;
+
+pub use recorder::{SessionPeaks, TelemetryCsvRecorder};
 
 use crate::i18n::{self, Locale};
 use crate::platform::{HardwareExtras, PlatformKind};
