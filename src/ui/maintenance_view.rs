@@ -1,6 +1,7 @@
 //! Startup application manager, safe temporary cache cleaner, and 1-click System Repair tools.
 
 use super::{HardwareForgeApp, theme};
+use crate::i18n;
 use crate::maintenance::{StartupItem, SystemRepairAction, SystemRepairResult, TempCacheTarget};
 use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
 
@@ -14,6 +15,9 @@ impl HardwareForgeApp {
         last_repair: &Option<SystemRepairResult>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
+
         let mut cache_rows = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
         if temp_caches.is_empty() {
             cache_rows = cache_rows.child(
@@ -21,9 +25,9 @@ impl HardwareForgeApp {
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(if loading {
-                        "Escaneando cachés temporales..."
+                        c.maint_temp_scanning
                     } else {
-                        "No se encontraron carpetas temporales escaneables."
+                        c.maint_temp_empty
                     }),
             );
         } else {
@@ -61,9 +65,10 @@ impl HardwareForgeApp {
                                         .text_size(px(11.))
                                         .text_color(rgb(theme::TEXT_MUTED))
                                         .child(format!(
-                                            "{} · {} archivos",
+                                            "{} · {} {}",
                                             target.path.display(),
-                                            target.file_count
+                                            target.file_count,
+                                            c.maint_files_unit
                                         )),
                                 ),
                         )
@@ -104,7 +109,7 @@ impl HardwareForgeApp {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
-                                                .child("Limpiar"),
+                                                .child(c.maint_btn_clean),
                                         ),
                                 ),
                         ),
@@ -120,9 +125,9 @@ impl HardwareForgeApp {
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(if loading {
-                        "Auditando programas de inicio..."
+                        c.maint_startup_scanning
                     } else {
-                        "No se detectaron entradas de inicio de usuario."
+                        c.maint_startup_empty
                     }),
             );
         } else {
@@ -199,9 +204,9 @@ impl HardwareForgeApp {
                                             rgb(theme::ACCENT_CYAN)
                                         })
                                         .child(if item.enabled {
-                                            "Desactivar"
+                                            c.maint_btn_disable
                                         } else {
-                                            "Reactivar"
+                                            c.maint_btn_enable
                                         }),
                                 ),
                         ),
@@ -236,13 +241,13 @@ impl HardwareForgeApp {
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Mantenimiento y Arranque"),
+                                    .child(c.maint_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Auditá programas de inicio de forma reversible y liberá archivos temporales seguros (sin tocar archivos personales)."),
+                                    .child(c.maint_subtitle),
                             ),
                     )
                     .child(
@@ -266,9 +271,9 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(if loading {
-                                        "Escaneando..."
+                                        c.disks_btn_scanning
                                     } else {
-                                        "Re-escanear"
+                                        c.maint_btn_rescan
                                     }),
                             ),
                     ),
@@ -295,17 +300,18 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Reparación y Respaldo del Sistema (1 clic)"),
+                                    .child(c.maint_repair_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Herramientas nativas del SO (DISM/SFC, pila de red, caché Windows Update y Punto de Restauración)."),
+                                    .child(c.maint_repair_subtitle),
                             ),
                     )
                     .child({
-                        let mut repair_rows = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
+                        let mut repair_rows =
+                            div().w_full().min_w_0().flex().flex_col().gap(px(8.));
                         for action in SystemRepairAction::ALL {
                             let supported = action.supported_on_current_os();
                             let is_running = repair_running == Some(action);
@@ -334,13 +340,13 @@ impl HardwareForgeApp {
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child(action.title()),
+                                                    .child(action.title_for(locale)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(rgb(theme::TEXT_MUTED))
-                                                    .child(action.description()),
+                                                    .child(action.description_for(locale)),
                                             ),
                                     )
                                     .child(
@@ -380,11 +386,11 @@ impl HardwareForgeApp {
                                                         rgb(theme::TEXT_PRIMARY)
                                                     })
                                                     .child(if !supported {
-                                                        "Solo Windows"
+                                                        c.maint_only_windows
                                                     } else if is_running {
-                                                        "Ejecutando..."
+                                                        c.maint_running
                                                     } else {
-                                                        "Ejecutar"
+                                                        c.tests_btn_run
                                                     }),
                                             ),
                                     ),
@@ -462,7 +468,7 @@ impl HardwareForgeApp {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Limpieza segura de temporales"),
+                            .child(c.maint_temp_title),
                     )
                     .child(cache_rows),
             )
@@ -483,7 +489,7 @@ impl HardwareForgeApp {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Programas al inicio (Startup Apps — reversible)"),
+                            .child(c.maint_startup_title),
                     )
                     .child(startup_rows),
             )

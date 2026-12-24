@@ -11,11 +11,13 @@
 //! - [`profiles`]: *Oficina Liviano*, *Oficina Pesado*, and *Gamer* recommendation engine.
 //! - [`optimizer`]: Automatic pre-apply JSON snapshots and 1-click rollback.
 //! - [`updater`]: Private GitHub Releases auto-updater with SHA-256 verification.
+//! - [`i18n`]: Compile-time Spanish, English, and Brazilian Portuguese localization.
 //! - [`ui`]: Precision telemetry GPUI desktop interface.
 
 pub mod benchmarks;
 pub mod config;
 pub mod hardware;
+pub mod i18n;
 pub mod maintenance;
 pub mod optimizer;
 pub mod platform;

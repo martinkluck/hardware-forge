@@ -2,6 +2,7 @@
 
 use super::{HardwareForgeApp, components, theme};
 use crate::hardware::HealthStatus;
+use crate::i18n;
 use crate::maintenance::SystemRepairAction;
 use crate::platform::SystemSettingsState;
 use crate::profiles::ProfileKind;
@@ -13,6 +14,8 @@ impl HardwareForgeApp {
         profile: ProfileKind,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
         let active = self.config.active_profile == profile;
         div()
             .id(SharedString::from(format!("prof-{profile:?}")))
@@ -56,7 +59,7 @@ impl HardwareForgeApp {
                             } else {
                                 rgb(theme::TEXT_PRIMARY)
                             })
-                            .child(profile.title()),
+                            .child(profile.title_for(locale)),
                     )
                     .when(active, |el| {
                         el.child(
@@ -69,7 +72,7 @@ impl HardwareForgeApp {
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::ACCENT_CYAN))
-                                .child("ACTIVO"),
+                                .child(c.profiles_active_badge),
                         )
                     }),
             )
@@ -78,7 +81,7 @@ impl HardwareForgeApp {
                     .min_w_0()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(profile.description()),
+                    .child(profile.description_for(locale)),
             )
     }
 
@@ -90,6 +93,9 @@ impl HardwareForgeApp {
         repair_running: Option<SystemRepairAction>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
+
         // 2x2 grid so all 4 profiles have generous room and never clip on any DPI.
         let profile_grid = div()
             .w_full()
@@ -151,7 +157,7 @@ impl HardwareForgeApp {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Exportar perfil .json"),
+                                            .child(c.profiles_export_json),
                                     ),
                             )
                             .child(
@@ -173,7 +179,7 @@ impl HardwareForgeApp {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::ACCENT_CYAN))
-                                            .child("Importar perfil .json"),
+                                            .child(c.profiles_import_json),
                                     ),
                             ),
                     ),
@@ -191,9 +197,9 @@ impl HardwareForgeApp {
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_SECONDARY))
                     .child(if system_loading {
-                        "Analizando configuración actual del sistema en segundo plano..."
+                        c.profiles_analyzing
                     } else {
-                        "No se pudo leer el estado actual del sistema."
+                        c.profiles_read_error
                     }),
             );
         } else {
@@ -269,7 +275,7 @@ impl HardwareForgeApp {
                                                         .text_size(px(13.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(theme::TEXT_PRIMARY))
-                                                        .child(rec.title.clone()),
+                                                        .child(rec.key.title_for(locale)),
                                                 )
                                                 .child(
                                                     div()
@@ -277,8 +283,8 @@ impl HardwareForgeApp {
                                                         .text_color(rgb(theme::TEXT_MUTED))
                                                         .child(format!(
                                                             "{} · {}",
-                                                            rec.category,
-                                                            rec.impact.label()
+                                                            rec.key.category_for(locale),
+                                                            rec.impact.label_for(locale)
                                                         )),
                                                 ),
                                         )
@@ -335,7 +341,7 @@ impl HardwareForgeApp {
                                             .border_color(rgb(theme::BORDER_HAIRLINE))
                                             .text_size(px(11.))
                                             .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("No soportado por este adaptador"),
+                                            .child(c.profiles_unsupported),
                                     )
                                 })
                                 .when(self.config.active_profile == ProfileKind::Custom, |el| {
@@ -358,12 +364,15 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::ACCENT_CYAN))
-                                                    .child("Cambiar"),
+                                                    .child(c.profiles_btn_change),
                                             ),
                                     )
                                 })
                                 .when(rec.already_optimal && !unsupported, |el| {
-                                    el.child(components::status_pill(HealthStatus::Pass))
+                                    el.child(components::status_pill_for(
+                                        HealthStatus::Pass,
+                                        locale,
+                                    ))
                                 })
                         }),
                 );
@@ -391,7 +400,7 @@ impl HardwareForgeApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Vista previa de comandos exactos a ejecutar"),
+                            .child(c.profiles_cmd_preview_title),
                     )
                     .child(
                         div()
@@ -403,9 +412,9 @@ impl HardwareForgeApp {
                                 rgb(theme::STATUS_PASS)
                             })
                             .child(if plan.requires_elevation {
-                                "Pedirá autorización Admin / UAC (1 sola vez)"
+                                c.profiles_cmd_needs_admin
                             } else {
-                                "Sin privilegios de administrador"
+                                c.profiles_cmd_no_admin
                             }),
                     ),
             );
@@ -415,7 +424,7 @@ impl HardwareForgeApp {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Tu sistema ya cumple con las recomendaciones seleccionadas para este perfil."),
+                    .child(c.profiles_cmd_empty),
             );
         } else {
             for cmd in &plan.commands {
@@ -457,16 +466,16 @@ impl HardwareForgeApp {
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Perfiles y Recomendaciones"),
+                                    .child(c.profiles_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child(if system_loading {
-                                        "Leyendo configuración actual del sistema..."
+                                        c.profiles_loading_sub
                                     } else {
-                                        "Elegí el perfil de uso, revisá las diferencias reales y aplicá con backup automático."
+                                        c.profiles_subtitle
                                     }),
                             ),
                     )
@@ -503,9 +512,9 @@ impl HardwareForgeApp {
                                                 if repair_running
                                                     == Some(SystemRepairAction::CreateRestorePoint)
                                                 {
-                                                    "Creando respaldo..."
+                                                    c.profiles_creating_backup
                                                 } else {
-                                                    "Punto de Restauración"
+                                                    c.profiles_restore_point_btn
                                                 },
                                             ),
                                     ),
@@ -530,9 +539,9 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_SECONDARY))
                                             .child(if system_loading {
-                                                "Leyendo..."
+                                                c.profiles_reading
                                             } else {
-                                                "Refrescar"
+                                                c.disks_btn_refresh
                                             }),
                                     ),
                             )
@@ -564,11 +573,15 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child(if applying {
-                                                "Aplicando...".to_string()
+                                                c.profiles_applying.to_string()
                                             } else if selected_count > 0 {
-                                                format!("Aplicar {selected_count} cambios (con backup)")
+                                                format!(
+                                                    "{} {selected_count} {}",
+                                                    c.profiles_apply_prefix,
+                                                    c.profiles_apply_suffix
+                                                )
                                             } else {
-                                                "Todo óptimo".to_string()
+                                                c.profiles_all_optimal.to_string()
                                             }),
                                     ),
                             ),

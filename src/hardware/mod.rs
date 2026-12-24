@@ -6,6 +6,7 @@
 
 pub mod smart;
 
+use crate::i18n::{self, Locale};
 use crate::platform::{HardwareExtras, PlatformKind};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -24,13 +25,19 @@ pub enum HealthStatus {
 }
 
 impl HealthStatus {
+    /// Short badge label localized for `locale`.
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        let c = i18n::copy(locale);
+        match self {
+            Self::Pass => c.health_pass,
+            Self::Warn => c.health_warn,
+            Self::Fail => c.health_fail,
+        }
+    }
+
     /// Short Spanish badge label.
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "ÓPTIMO",
-            Self::Warn => "ATENCIÓN",
-            Self::Fail => "CRÍTICO",
-        }
+        self.label_for(Locale::Es)
     }
 }
 

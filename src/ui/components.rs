@@ -4,11 +4,17 @@
 //! separation, and zero generic widget bloat.
 
 use crate::hardware::HealthStatus;
+use crate::i18n::Locale;
 use crate::ui::theme;
 use gpui::{FontWeight, IntoElement, Rgba, div, prelude::*, px, rgb};
 
-/// Renders a crisp status badge with a geometric indicator dot.
+/// Renders a crisp status badge with a geometric indicator dot in Spanish.
 pub fn status_pill(status: HealthStatus) -> impl IntoElement {
+    status_pill_for(status, Locale::Es)
+}
+
+/// Renders a crisp status badge with a geometric indicator dot localized for `locale`.
+pub fn status_pill_for(status: HealthStatus, locale: Locale) -> impl IntoElement {
     div()
         .flex_shrink_0()
         .flex()
@@ -33,7 +39,7 @@ pub fn status_pill(status: HealthStatus) -> impl IntoElement {
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::status_color(status))
-                .child(status.label()),
+                .child(status.label_for(locale)),
         )
 }
 
