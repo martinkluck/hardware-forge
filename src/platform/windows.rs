@@ -1005,10 +1005,14 @@ mod tests {
             target_value: "disabled".into(),
             network_service: "Ethernet 2".into(),
         });
-        assert_eq!(
-            eee.command_preview,
-            "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE' -RegistryValue 0"
+        assert!(
+            eee.command_preview.contains(
+                "Get-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE'"
+            )
         );
+        assert!(eee.command_preview.contains(
+            "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*EEE' -RegistryValue 0"
+        ));
 
         let im = command_for_change(&SettingChange {
             key: SettingKey::NetworkLowLatency,
@@ -1016,10 +1020,12 @@ mod tests {
             target_value: "optimized".into(),
             network_service: "Ethernet 2".into(),
         });
-        assert_eq!(
-            im.command_preview,
+        assert!(im.command_preview.contains(
+            "Get-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*InterruptModeration'"
+        ));
+        assert!(im.command_preview.contains(
             "Set-NetAdapterAdvancedProperty -Name 'Ethernet 2' -RegistryKeyword '*InterruptModeration' -RegistryValue 0"
-        );
+        ));
     }
 
     #[test]
