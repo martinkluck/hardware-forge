@@ -81,7 +81,7 @@ jobs:
   build-macos:
     needs: [prepare-tag]
     if: needs.prepare-tag.outputs.should_release == 'true'
-    name: Build macOS (.dmg arm64 + x86_64)
+    name: Build macOS (.dmg arm64 + x86_64 + universal)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,30 +101,61 @@ jobs:
         with:
           key: release-macos-universal
 
-      - name: Build and package macOS .dmg installers (arm64 & x86_64)
+      - name: Import Apple Developer ID certificate (optional)
+        if: env.APPLE_CERTIFICATE_BASE64 != ''
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "ci-keychain" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "ci-keychain" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
+      - name: Build and package macOS .dmg installers (arm64, x86_64 & universal)
         env:
           HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
 
-          package_macos() {
-            local target="$1"
-            local updater_bin="$2"
-            local dmg_name="$3"
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
 
-            cargo build --release --target "$target"
-            cp "target/${target}/release/hardware-forge" "dist/${updater_bin}"
-            chmod +x "dist/${updater_bin}"
+          cp "target/aarch64-apple-darwin/release/hardware-forge" "dist/hardware-forge-macos-arm64"
+          cp "target/x86_64-apple-darwin/release/hardware-forge" "dist/hardware-forge-macos-x86_64"
+          chmod +x dist/hardware-forge-macos-*
 
-            local stage="dist/dmg-stage-${target}"
+          lipo -create \
+            "target/aarch64-apple-darwin/release/hardware-forge" \
+            "target/x86_64-apple-darwin/release/hardware-forge" \
+            -output "dist/hardware-forge-macos-universal"
+          chmod +x "dist/hardware-forge-macos-universal"
+
+          package_macos_bundle() {
+            local bin_path="$1"
+            local dmg_name="$2"
+            local make_app_zip="${3:-false}"
+
+            local stage="dist/dmg-stage-${dmg_name}"
             local app="${stage}/HardwareForge.app"
             rm -rf "$stage"
             mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-            cp "target/${target}/release/hardware-forge" "$app/Contents/MacOS/hardware-forge"
+            cp "$bin_path" "$app/Contents/MacOS/hardware-forge"
             chmod +x "$app/Contents/MacOS/hardware-forge"
             cp assets/icon.icns "$app/Contents/Resources/AppIcon.icns"
 
@@ -146,7 +177,16 @@ jobs:
           </plist>
           EOF
 
-            codesign --force --deep --sign - "$app"
+            if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+              codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app"
+            else
+              codesign --force --deep --sign - "$app"
+            fi
+
+            if [[ "$make_app_zip" == "true" ]]; then
+              ditto -c -k --sequesterRsrc --keepParent "$app" "dist/HardwareForge-macos-universal.app.zip"
+            fi
+
             ln -s /Applications "${stage}/Applications"
 
             hdiutil create -volname "HardwareForge ${VERSION}" \
@@ -154,11 +194,22 @@ jobs:
               -ov -format UDZO \
               "dist/${dmg_name}"
 
+            if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+              xcrun notarytool submit "dist/${dmg_name}" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_PASSWORD" \
+                --wait
+              xcrun stapler staple "dist/${dmg_name}"
+            fi
+
             rm -rf "$stage"
           }
 
-          package_macos aarch64-apple-darwin hardware-forge-macos-arm64 HardwareForge-macos-arm64.dmg
-          package_macos x86_64-apple-darwin hardware-forge-macos-x86_64 HardwareForge-macos-x86_64.dmg
+          package_macos_bundle "dist/hardware-forge-macos-arm64" "HardwareForge-macos-arm64.dmg" false
+          package_macos_bundle "dist/hardware-forge-macos-x86_64" "HardwareForge-macos-x86_64.dmg" false
+          package_macos_bundle "dist/hardware-forge-macos-universal" "HardwareForge-macos-universal.dmg" true
+          rm -f "dist/hardware-forge-macos-universal"
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
@@ -169,24 +220,24 @@ jobs:
   build-windows:
     needs: [prepare-tag]
     if: needs.prepare-tag.outputs.should_release == 'true'
-    name: Build Windows (x86_64)
+    name: Build Windows (x86_64 + arm64 + Setup)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare-tag.outputs.tag }}
 
-      - name: Install Rust toolchain & Windows target
+      - name: Install Rust toolchain & Windows targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-x86_64-pc-windows-msvc
+          key: release-windows-multiarch
 
-      - name: Build release binary
+      - name: Build release binaries (x86_64 & arm64)
         shell: pwsh
         env:
           HARDWAREFORGE_UPDATE_TOKEN: ${{ secrets.UPDATE_READ_TOKEN }}
@@ -196,18 +247,77 @@ jobs:
             Write-Host "Using fast lld-link linker"
           }
           cargo build --release --target x86_64-pc-windows-msvc
+          cargo build --release --target aarch64-pc-windows-msvc
 
-      - name: Package Windows artifacts
+      - name: Package Windows artifacts & Inno Setup installer
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" "dist/hardware-forge-windows-x86_64.exe"
-          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/hardware-forge.exe" -DestinationPath "dist/HardwareForge-windows-x86_64.zip"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+
+          $x64Exe = "target/x86_64-pc-windows-msvc/release/hardware-forge.exe"
+          $arm64Exe = "target/aarch64-pc-windows-msvc/release/hardware-forge.exe"
+
+          if ($env:WINDOWS_CERT_BASE64 -and $env:WINDOWS_CERT_PASSWORD) {
+            $pfxPath = "$env:RUNNER_TEMP\win-signing.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1 -ExpandProperty FullName
+            if ($signtool) {
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $x64Exe $arm64Exe
+            }
+            Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue
+          }
+
+          Copy-Item $x64Exe "dist/hardware-forge-windows-x86_64.exe"
+          Copy-Item $arm64Exe "dist/hardware-forge-windows-arm64.exe"
+          Compress-Archive -Path $x64Exe -DestinationPath "dist/HardwareForge-windows-x86_64.zip"
+          Compress-Archive -Path $arm64Exe -DestinationPath "dist/HardwareForge-windows-arm64.zip"
+
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if ($iscc) {
+            @"
+          [Setup]
+          AppName=HardwareForge
+          AppVersion=$version
+          DefaultDirName={autopf}\HardwareForge
+          DefaultGroupName=HardwareForge
+          UninstallDisplayIcon={app}\hardware-forge.exe
+          SetupIconFile=assets\icon.ico
+          OutputDir=dist
+          OutputBaseFilename=HardwareForge-windows-x86_64-setup
+          Compression=lzma2
+          SolidCompression=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+
+          [Files]
+          Source: "target\x86_64-pc-windows-msvc\release\hardware-forge.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\HardwareForge"; Filename: "{app}\hardware-forge.exe"
+          Name: "{autodesktop}\HardwareForge"; Filename: "{app}\hardware-forge.exe"; Tasks: desktopicon
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Crear acceso directo en el Escritorio"; GroupDescription: "Accesos directos:"
+
+          [Run]
+          Filename: "{app}\hardware-forge.exe"; Description: "Abrir HardwareForge"; Flags: nowait postinstall skipifsilent
+          "@ | Set-Content -Path "hardware-forge.iss" -Encoding UTF8
+            & $iscc "hardware-forge.iss"
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hardware-forge-windows-x86_64
+          name: hardware-forge-windows
           path: dist/*
 
   publish-release:

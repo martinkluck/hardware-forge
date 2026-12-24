@@ -38,6 +38,11 @@ impl SystemAdapter for MacOsAdapter {
             &["read", "NSGlobalDomain", "NSWindowResizeTime"],
         )
         .unwrap_or_default();
+        let mouse_linear = run_stdout(
+            "defaults",
+            &["read", "NSGlobalDomain", "com.apple.mouse.linear"],
+        )
+        .unwrap_or_default();
 
         let power_mode = parse_pmset_power_mode(&pmset);
         let ac_sleep_minutes = parse_pmset_numeric(&pmset, "displaysleep").unwrap_or(10);
@@ -61,6 +66,12 @@ impl SystemAdapter for MacOsAdapter {
             Ok(val) if val <= 0.01 => "foreground".to_string(),
             _ => "balanced".to_string(),
         };
+        let mouse_acceleration =
+            if mouse_linear.trim() == "1" || mouse_linear.trim().eq_ignore_ascii_case("true") {
+                "disabled".to_string()
+            } else {
+                "enabled".to_string()
+            };
 
         Ok(SystemSettingsState {
             platform: PlatformKind::MacOs,
@@ -74,7 +85,7 @@ impl SystemAdapter for MacOsAdapter {
             foreground_priority,
             usb_selective_suspend: "n/a".to_string(),
             gpu_hardware_scheduling: "n/a".to_string(),
-            mouse_acceleration: "n/a".to_string(),
+            mouse_acceleration,
             delivery_optimization: "n/a".to_string(),
             background_apps: "n/a".to_string(),
             windows_telemetry: "n/a".to_string(),
@@ -347,9 +358,24 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 requires_elevation: false,
             }
         }
+        SettingKey::MouseAcceleration => {
+            // macOS 14+ (Sonoma/Sequoia) linear pointer tracking (`com.apple.mouse.linear = YES` disables acceleration).
+            let linear_val = if change.target_value == "disabled" {
+                "YES"
+            } else {
+                "NO"
+            };
+            PlannedCommand {
+                key: change.key,
+                description: format!("Aceleración del mouse en macOS -> {}", change.target_value),
+                command_preview: format!(
+                    "defaults write NSGlobalDomain com.apple.mouse.linear -bool {linear_val}"
+                ),
+                requires_elevation: false,
+            }
+        }
         SettingKey::UsbSelectiveSuspend
         | SettingKey::GpuHardwareScheduling
-        | SettingKey::MouseAcceleration
         | SettingKey::DeliveryOptimization
         | SettingKey::BackgroundApps
         | SettingKey::WindowsTelemetry
@@ -475,15 +501,45 @@ fn parse_dns_servers(raw: &str) -> String {
     }
 }
 
-fn read_macos_gpu() -> Option<String> {
-    let out = run_stdout("system_profiler", &["SPDisplaysDataType"])?;
-    for line in out.lines() {
+fn parse_macos_gpus(raw: &str) -> Option<String> {
+    let mut gpus: Vec<String> = Vec::new();
+    let mut current_model: Option<String> = None;
+    let mut current_cores: Option<String> = None;
+
+    let flush =
+        |model: &mut Option<String>, cores: &mut Option<String>, out_list: &mut Vec<String>| {
+            if let Some(m) = model.take() {
+                if let Some(c) = cores.take() {
+                    out_list.push(format!("{m} ({c} núcleos)"));
+                } else {
+                    out_list.push(m);
+                }
+            } else {
+                cores.take();
+            }
+        };
+
+    for line in raw.lines() {
         let trimmed = line.trim();
         if let Some(model) = trimmed.strip_prefix("Chipset Model:") {
-            return Some(model.trim().to_string());
+            flush(&mut current_model, &mut current_cores, &mut gpus);
+            current_model = Some(model.trim().to_string());
+        } else if let Some(cores) = trimmed.strip_prefix("Total Number of Cores:") {
+            current_cores = Some(cores.trim().to_string());
         }
     }
-    None
+    flush(&mut current_model, &mut current_cores, &mut gpus);
+
+    if gpus.is_empty() {
+        None
+    } else {
+        Some(gpus.join(" + "))
+    }
+}
+
+fn read_macos_gpu() -> Option<String> {
+    let out = run_stdout("system_profiler", &["SPDisplaysDataType"])?;
+    parse_macos_gpus(&out)
 }
 
 fn read_macos_battery() -> Option<String> {
@@ -564,12 +620,28 @@ fn read_macos_link_speed() -> Option<String> {
     Some(format!("{service} · Conectada"))
 }
 
+fn detect_root_disk_whole() -> Option<String> {
+    let root_info = run_stdout("diskutil", &["info", "/"])?;
+    for line in root_info.lines() {
+        let trimmed = line.trim();
+        if let Some(whole) = trimmed.strip_prefix("Part of Whole:") {
+            let w = whole.trim();
+            if !w.is_empty() {
+                return Some(w.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn read_macos_smart() -> Option<String> {
-    let info = run_stdout("diskutil", &["info", "disk0"])?;
+    let target_disk = detect_root_disk_whole().unwrap_or_else(|| "disk0".to_string());
+    let info = run_stdout("diskutil", &["info", &target_disk])
+        .or_else(|| run_stdout("diskutil", &["info", "disk0"]))?;
     for line in info.lines() {
         let trimmed = line.trim();
         if let Some(status) = trimmed.strip_prefix("SMART Status:") {
-            return Some(format!("SMART {}", status.trim()));
+            return Some(format!("SMART {} ({})", status.trim(), target_disk));
         }
     }
     None
@@ -664,6 +736,32 @@ Ethernet Address: 11:22:33:44:55:66
         assert_eq!(
             escape_applescript_string(r#"foo "bar" \ baz"#),
             r#"foo \"bar\" \\ baz"#
+        );
+    }
+
+    #[test]
+    fn builds_macos_mouse_acceleration_and_parses_multi_gpu() {
+        let off = command_for_change(&SettingChange {
+            key: SettingKey::MouseAcceleration,
+            previous_value: "enabled".into(),
+            target_value: "disabled".into(),
+            network_service: "Wi-Fi".into(),
+        });
+        assert!(!off.requires_elevation);
+        assert!(
+            off.command_preview
+                .contains("com.apple.mouse.linear -bool YES")
+        );
+
+        let sample = "\
+Graphics/Displays:
+    Apple M3 Pro:
+      Chipset Model: Apple M3 Pro
+      Total Number of Cores: 18
+";
+        assert_eq!(
+            parse_macos_gpus(sample).as_deref(),
+            Some("Apple M3 Pro (18 núcleos)")
         );
     }
 }

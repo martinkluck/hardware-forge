@@ -276,11 +276,36 @@ $mpo = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm' -Name 'Ove
     fn read_hardware_extras(&self) -> HardwareExtras {
         let ps_script = format!(
             r#"{PS_SELECT_PRIMARY_ADAPTER}
-$gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name)
+$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {{ $_.Name }})
+$filteredGpus = @($gpus | Where-Object {{ $_.Name -notlike '*Basic Display*' }})
+if ($filteredGpus.Count -gt 0) {{ $gpus = $filteredGpus }}
+$gpuNames = @($gpus | ForEach-Object {{
+  $vram = if ($_.AdapterRAM -and $_.AdapterRAM -gt 0) {{
+    $gb = [math]::Round($_.AdapterRAM / 1GB, 1)
+    if ($gb -ge 0.5) {{ " ($gb GB)" }} else {{ '' }}
+  }} else {{ '' }}
+  "$($_.Name)$vram"
+}} | Select-Object -Unique)
+$gpu = $gpuNames -join ' + '
 $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
 $bad = @($disks | Where-Object {{ $_.HealthStatus -ne 'Healthy' }})
 $diskBad = ($bad | ForEach-Object {{ "$($_.FriendlyName): $($_.HealthStatus)" }}) -join ', '
-$batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
+$battObj = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$battParts = @()
+if ($battObj -and $null -ne $battObj.EstimatedChargeRemaining) {{
+  $battParts += "$($battObj.EstimatedChargeRemaining)%"
+  $designCap = (Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DesignedCapacity)
+  $fullCap = (Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullChargedCapacity)
+  if ($designCap -and $fullCap -and $designCap -gt 0) {{
+    $health = [math]::Min(100, [math]::Round(($fullCap / $designCap) * 100))
+    $battParts += "Salud $health%"
+  }}
+  $cycles = (Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CycleCount)
+  if ($cycles -and $cycles -gt 0) {{
+    $battParts += "$cycles ciclos"
+  }}
+}}
+$batt = $battParts -join ' · '
 $ramSticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
 $ramMhz = 0
 if ($ramSticks.Count -gt 0) {{
@@ -289,10 +314,10 @@ if ($ramSticks.Count -gt 0) {{
   if ($spd) {{ $ramMhz = [int]$spd }}
 }}
 @{{
-  gpu = if ($gpu) {{ "$gpu" }} else {{ '' }}
+  gpu = "$gpu"
   disk_count = $disks.Count
   disk_bad = "$diskBad"
-  battery = if ($batt) {{ "$batt%" }} else {{ '' }}
+  battery = "$batt"
   ram_count = $ramSticks.Count
   ram_mhz = $ramMhz
   net_name = if ($net) {{ "$($net.Name)" }} else {{ '' }}
@@ -516,16 +541,19 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
     let iface = ps_escape(&change.network_service);
     match change.key {
         SettingKey::PowerMode => {
+            // On Windows 11 Modern Standby (S0ix) laptops, classic High Performance / Power Saver
+            // schemes may be restricted; attempt activation/duplication and fall back cleanly
+            // to SCHEME_BALANCED without aborting the rest of the optimization batch.
             let cmd = match change.target_value.as_str() {
                 "low_power" => format!(
-                    "powercfg /setactive {SCHEME_POWER_SAVER} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_POWER_SAVER} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
+                    "powercfg /setactive {SCHEME_POWER_SAVER} 2>$null ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_POWER_SAVER} 2>$null | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] 2>$null }} }}; if ($LASTEXITCODE -ne 0) {{ powercfg /setactive {SCHEME_BALANCED} 2>$null | Out-Null; $global:LASTEXITCODE = 0 }}"
                 ),
                 "high_performance" => format!(
                     // Desktop PCs (no battery) activate/duplicate Ultimate Performance; laptops use High Performance.
-                    "$guid = if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) {{ '{SCHEME_HIGH_PERFORMANCE}' }} else {{ '{SCHEME_ULTIMATE_PERFORMANCE}' }}; powercfg /setactive $guid ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme $guid | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} else {{ powercfg /setactive {SCHEME_HIGH_PERFORMANCE} }} }}"
+                    "$guid = if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) {{ '{SCHEME_HIGH_PERFORMANCE}' }} else {{ '{SCHEME_ULTIMATE_PERFORMANCE}' }}; powercfg /setactive $guid 2>$null ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme $guid 2>$null | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] 2>$null }} else {{ powercfg /setactive {SCHEME_HIGH_PERFORMANCE} 2>$null }} }}; if ($LASTEXITCODE -ne 0) {{ powercfg /setactive {SCHEME_BALANCED} 2>$null | Out-Null; $global:LASTEXITCODE = 0 }}"
                 ),
                 _ => format!(
-                    "powercfg /setactive {SCHEME_BALANCED} ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_BALANCED} | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] }} }}"
+                    "powercfg /setactive {SCHEME_BALANCED} 2>$null ; if ($LASTEXITCODE -ne 0) {{ $dup = (powercfg /duplicatescheme {SCHEME_BALANCED} 2>$null | Out-String); if ($dup -match '([0-9a-f-]{{36}})') {{ powercfg /setactive $Matches[1] 2>$null }} }}; if ($LASTEXITCODE -ne 0) {{ $global:LASTEXITCODE = 0 }}"
                 ),
             };
             PlannedCommand {
@@ -585,8 +613,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                     change.target_value
                 ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*EEE' -RegistryValue {}",
-                    iface, reg_val
+                    "if (Get-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword '*EEE' -ErrorAction SilentlyContinue) {{ Set-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword '*EEE' -RegistryValue {reg_val} }} elseif (Get-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword 'EEELinkAdvertisement' -ErrorAction SilentlyContinue) {{ Set-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword 'EEELinkAdvertisement' -RegistryValue {reg_val} }}"
                 ),
                 requires_elevation: true,
             }
@@ -604,8 +631,7 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                     if reg_val == 0 { "Disabled" } else { "Enabled" }
                 ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*InterruptModeration' -RegistryValue {}",
-                    iface, reg_val
+                    "if (Get-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword '*InterruptModeration' -ErrorAction SilentlyContinue) {{ Set-NetAdapterAdvancedProperty -Name '{iface}' -RegistryKeyword '*InterruptModeration' -RegistryValue {reg_val} }}"
                 ),
                 requires_elevation: true,
             }
@@ -1087,5 +1113,20 @@ mod tests {
 
         let mpo_on = mk(SettingKey::MultiplaneOverlay, "enabled");
         assert!(mpo_on.command_preview.contains("Remove-ItemProperty"));
+
+        // NIC advanced properties must guard existence so Wi-Fi adapters lacking *EEE do not abort batches.
+        let eee = mk(SettingKey::NetworkPowerSaving, "disabled");
+        assert!(
+            eee.command_preview
+                .contains("Get-NetAdapterAdvancedProperty")
+        );
+        assert!(eee.command_preview.contains("'*EEE'"));
+
+        let im = mk(SettingKey::NetworkLowLatency, "optimized");
+        assert!(
+            im.command_preview
+                .contains("Get-NetAdapterAdvancedProperty")
+        );
+        assert!(im.command_preview.contains("'*InterruptModeration'"));
     }
 }
