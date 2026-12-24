@@ -1,13 +1,89 @@
 //! Left navigation rail, live Telemetry Dashboard, CPU sensor prompt, and CPU/RAM/GPU detail views.
 
 use super::{ActiveTab, HardwareForgeApp, ProcessSort, TelemetryDetail, components, theme};
-use crate::hardware::{self, HardwareSnapshot, SensorBackend};
-use crate::i18n;
+use crate::hardware::{self, HardwareSnapshot, SensorBackend, SessionPeaks};
+use crate::i18n::{self, Locale};
 use crate::updater::CURRENT_VERSION;
 use gpui::{
     Context, FontWeight, IntoElement, KeyDownEvent, SharedString, div, img, prelude::*, px, rgb,
 };
+use std::path::Path;
 use std::sync::Arc;
+
+struct RecorderCopy {
+    strip_title: &'static str,
+    peak_cpu: &'static str,
+    peak_temp: &'static str,
+    peak_ram: &'static str,
+    min_health: &'static str,
+    reset_peaks: &'static str,
+    record_csv: &'static str,
+    stop_recording: &'static str,
+    samples_unit: &'static str,
+}
+
+const fn recorder_copy(locale: Locale) -> RecorderCopy {
+    match locale {
+        Locale::Es => RecorderCopy {
+            strip_title: "Picos de sesión",
+            peak_cpu: "Pico CPU",
+            peak_temp: "Pico Temp",
+            peak_ram: "Pico RAM",
+            min_health: "Salud mín.",
+            reset_peaks: "Reiniciar picos",
+            record_csv: "Grabar CSV",
+            stop_recording: "Detener grabación",
+            samples_unit: "muestras",
+        },
+        Locale::En => RecorderCopy {
+            strip_title: "Session peaks",
+            peak_cpu: "Peak CPU",
+            peak_temp: "Peak Temp",
+            peak_ram: "Peak RAM",
+            min_health: "Min Health",
+            reset_peaks: "Reset peaks",
+            record_csv: "Record CSV",
+            stop_recording: "Stop recording",
+            samples_unit: "samples",
+        },
+        Locale::PtBr => RecorderCopy {
+            strip_title: "Picos da sessão",
+            peak_cpu: "Pico CPU",
+            peak_temp: "Pico Temp",
+            peak_ram: "Pico RAM",
+            min_health: "Saúde mín.",
+            reset_peaks: "Zerar picos",
+            record_csv: "Gravar CSV",
+            stop_recording: "Parar gravação",
+            samples_unit: "amostras",
+        },
+    }
+}
+
+pub(super) fn format_recording_saved(locale: Locale, path: &Path, samples: u64) -> String {
+    match locale {
+        Locale::Es => format!(
+            "Telemetría CSV guardada ({samples} muestras): {}",
+            path.display()
+        ),
+        Locale::En => format!(
+            "Telemetry CSV saved ({samples} samples): {}",
+            path.display()
+        ),
+        Locale::PtBr => format!(
+            "Telemetria CSV salva ({samples} amostras): {}",
+            path.display()
+        ),
+    }
+}
+
+pub(super) fn format_recording_error(locale: Locale, err: &str) -> String {
+    match locale {
+        Locale::Es => format!("Error grabando telemetría CSV: {err}"),
+        Locale::En => format!("Error recording telemetry CSV: {err}"),
+        Locale::PtBr => format!("Erro ao gravar telemetria CSV: {err}"),
+    }
+}
 
 impl HardwareForgeApp {
     pub(super) fn render_rail(
@@ -212,9 +288,13 @@ impl HardwareForgeApp {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_dashboard(
         &self,
         hw: &Option<HardwareSnapshot>,
+        peaks: &SessionPeaks,
+        recording_active: bool,
+        recording_samples: u64,
         installed_sensor: &Option<(SensorBackend, std::path::PathBuf)>,
         sensor_busy: bool,
         cx: &mut Context<Self>,
@@ -622,6 +702,8 @@ impl HardwareForgeApp {
                         )
                     }),
             )
+            // Compact Session Peaks strip + Live CSV Recorder controls
+            .child(self.render_session_peaks_strip(peaks, recording_active, recording_samples, cx))
             // Optional 1-click winget prompt on Windows when CPU temp sensor backend is not active
             .when(
                 cfg!(target_os = "windows")
@@ -1708,5 +1790,232 @@ impl HardwareForgeApp {
             )
             .child(body)
             .into_any_element()
+    }
+
+    fn render_session_peaks_strip(
+        &self,
+        peaks: &SessionPeaks,
+        recording_active: bool,
+        recording_samples: u64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
+        let rc = recorder_copy(locale);
+
+        let peak_cpu_val = if peaks.samples > 0 {
+            format!("{:.1}%", peaks.peak_cpu_percent)
+        } else {
+            c.na_short.into()
+        };
+        let peak_temp = peaks.peak_temp_c();
+        let peak_temp_val = peak_temp
+            .map(|t| format!("{t:.1} °C"))
+            .unwrap_or_else(|| c.na_short.into());
+        let peak_temp_color = match peak_temp {
+            Some(t) if t >= 90.0 => theme::STATUS_FAIL,
+            Some(t) if t >= 80.0 => theme::STATUS_WARN,
+            _ => theme::TEXT_PRIMARY,
+        };
+        let peak_ram_val = if peaks.samples > 0 {
+            format!("{:.1}%", peaks.peak_ram_percent)
+        } else {
+            c.na_short.into()
+        };
+        let peak_ram_color = if peaks.samples > 0 {
+            theme::ram_usage_color(peaks.peak_ram_percent)
+        } else {
+            theme::TEXT_MUTED
+        };
+        let min_health_val = peaks
+            .min_health_score
+            .map(|s| format!("{s}/100"))
+            .unwrap_or_else(|| c.na_short.into());
+        let min_health_color = match peaks.min_health_score {
+            Some(s) if s >= 85 => theme::STATUS_PASS,
+            Some(s) if s >= 65 => theme::STATUS_WARN,
+            Some(_) => theme::STATUS_FAIL,
+            None => theme::TEXT_MUTED,
+        };
+
+        let metric_chip = |label: &'static str, value: String, color: u32| {
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(5.))
+                .bg(rgb(0x0E1117))
+                .border_1()
+                .border_color(rgb(theme::BORDER_HAIRLINE))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(color))
+                        .child(value),
+                )
+        };
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(10.))
+            .rounded(px(8.))
+            .bg(rgb(theme::BG_PANEL))
+            .border_1()
+            .border_color(if recording_active {
+                rgb(theme::STATUS_FAIL)
+            } else {
+                rgb(theme::BORDER_HAIRLINE)
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(rc.strip_title),
+                    )
+                    .child(metric_chip(
+                        rc.peak_cpu,
+                        peak_cpu_val,
+                        if peaks.samples > 0 {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    ))
+                    .child(metric_chip(rc.peak_temp, peak_temp_val, peak_temp_color))
+                    .child(metric_chip(rc.peak_ram, peak_ram_val, peak_ram_color))
+                    .child(metric_chip(rc.min_health, min_health_val, min_health_color)),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(recording_active, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .bg(rgb(0x2F1215))
+                                .border_1()
+                                .border_color(rgb(theme::STATUS_FAIL))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded(px(3.))
+                                        .bg(rgb(theme::STATUS_FAIL)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::STATUS_FAIL))
+                                        .child(format!(
+                                            "REC · {} {}",
+                                            recording_samples, rc.samples_unit
+                                        )),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("btn-reset-peaks")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(rgb(theme::BG_CONTROL))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_HAIRLINE))
+                            .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_session_peaks(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(rc.reset_peaks),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-toggle-csv-recording")
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .bg(if recording_active {
+                                rgb(0x2F1215)
+                            } else {
+                                rgb(theme::ACCENT_CYAN_BG)
+                            })
+                            .border_1()
+                            .border_color(if recording_active {
+                                rgb(theme::STATUS_FAIL)
+                            } else {
+                                rgb(theme::ACCENT_CYAN)
+                            })
+                            .hover(move |s| {
+                                s.bg(if recording_active {
+                                    rgb(0x3F181C)
+                                } else {
+                                    rgb(theme::ACCENT_CYAN_HOVER)
+                                })
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_csv_recording(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if recording_active {
+                                        rgb(theme::STATUS_FAIL)
+                                    } else {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    })
+                                    .child(if recording_active {
+                                        rc.stop_recording
+                                    } else {
+                                        rc.record_csv
+                                    }),
+                            ),
+                    ),
+            )
     }
 }
