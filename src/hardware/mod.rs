@@ -123,6 +123,11 @@ impl TelemetryCollector {
         }
     }
 
+    /// Replaces cached hardware extras (e.g. refreshed periodically on a background thread).
+    pub fn update_extras(&mut self, extras: HardwareExtras) {
+        self.extras = extras;
+    }
+
     /// Samples current hardware metrics and returns an immutable [`HardwareSnapshot`].
     pub fn sample(&mut self) -> HardwareSnapshot {
         self.system.refresh_cpu_all();
@@ -191,15 +196,24 @@ impl TelemetryCollector {
             .iter()
             .filter(|(name, data)| {
                 let n = name.to_string_lossy();
-                let is_virtual = n.starts_with("lo")
-                    || n.starts_with("utun")
-                    || n.starts_with("awdl")
-                    || n.starts_with("llw")
-                    || n.starts_with("anpi")
-                    || n.starts_with("bridge")
-                    || n.starts_with("gif")
-                    || n.starts_with("stf")
-                    || n.starts_with("ap");
+                let lower = n.to_ascii_lowercase();
+                let is_virtual = lower.starts_with("lo")
+                    || lower.starts_with("utun")
+                    || lower.starts_with("awdl")
+                    || lower.starts_with("llw")
+                    || lower.starts_with("anpi")
+                    || lower.starts_with("bridge")
+                    || lower.starts_with("gif")
+                    || lower.starts_with("stf")
+                    || lower.starts_with("ap")
+                    || lower.contains("vethernet")
+                    || lower.contains("loopback")
+                    || lower.contains("teredo")
+                    || lower.contains("isatap")
+                    || lower.contains("npcap")
+                    || lower.contains("wintun")
+                    || lower.contains("tailscale")
+                    || lower.contains("bluetooth");
                 !is_virtual && (data.total_received() > 0 || data.total_transmitted() > 0)
             })
             .take(4)

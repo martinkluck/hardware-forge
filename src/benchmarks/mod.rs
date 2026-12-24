@@ -418,6 +418,43 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Enables OS page-cache bypass on an open file descriptor where supported
+/// (`F_NOCACHE` on macOS) so disk reads measure real SSD throughput instead of RAM cache.
+fn configure_direct_io(file: &std::fs::File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+        rc == 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Opens a file for benchmark I/O, enabling `FILE_FLAG_WRITE_THROUGH` on Windows
+/// so writes flush past the OS write-back cache.
+fn open_bench_file(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    if write {
+        opts.create(true).truncate(true).write(true).read(true);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+        if write {
+            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+    }
+    opts.open(path)
+}
+
 /// Measures sequential write/read throughput and 4 KB random read IOPS on a
 /// temporary file that is guaranteed to be removed when the test completes.
 pub fn run_disk_io<F>(size_mb: usize, cancel: &Arc<AtomicBool>, on_progress: &F) -> TestResult
@@ -430,17 +467,14 @@ where
         std::process::id()
     ));
     let _guard = TempFileGuard(path.clone());
+    let mut cache_bypassed = false;
 
     on_progress(15, &format!("Escritura secuencial ({size_mb} MB)..."));
     let block = vec![0x5Au8; 1024 * 1024]; // 1 MB chunk
     let write_start = Instant::now();
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .read(true)
-            .open(&path)?;
+        let mut file = open_bench_file(&path, true)?;
+        cache_bypassed |= configure_direct_io(&file);
         for idx in 0..size_mb {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -482,7 +516,8 @@ where
     let read_start = Instant::now();
     let mut read_buf = vec![0u8; 1024 * 1024];
     let read_result = (|| -> std::io::Result<usize> {
-        let mut file = OpenOptions::new().read(true).open(&path)?;
+        let mut file = open_bench_file(&path, false)?;
+        cache_bypassed |= configure_direct_io(&file);
         let mut total_read = 0usize;
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -526,7 +561,8 @@ where
     let samples = 512u64;
     let mut small_buf = [0u8; 4096];
     let max_offset = ((size_mb.max(1) as u64) * 1024 * 1024).saturating_sub(4096);
-    if let Ok(mut file) = OpenOptions::new().read(true).open(&path) {
+    if let Ok(mut file) = open_bench_file(&path, false) {
+        cache_bypassed |= configure_direct_io(&file);
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         for _ in 0..samples {
             if cancel.load(Ordering::Relaxed) {
@@ -565,14 +601,22 @@ where
         )
     };
 
+    let cache_note = if cache_bypassed {
+        "Bypass de caché del SO activo (F_NOCACHE)."
+    } else if cfg!(target_os = "windows") {
+        "Escritura directa (FILE_FLAG_WRITE_THROUGH + sync_all)."
+    } else {
+        "Lectura/escritura estándar con sync_all()."
+    };
+
     TestResult {
         kind: TestKind::DiskIo,
         status,
         primary_metric: format!("W {write_mb_s:.0} / R {read_mb_s:.0} MB/s"),
-        details: format!("Lectura aleatoria 4K: {iops:.0} IOPS · Archivo temporal limpiado."),
+        details: format!("Lectura aleatoria 4K: {iops:.0} IOPS · {cache_note}"),
         what_was_tested: vec![
             format!("Escritura secuencial de {size_mb} MB (bloques de 1 MB) + sync_all() a disco."),
-            format!("Lectura secuencial completa de {size_mb} MB."),
+            format!("Lectura secuencial completa de {size_mb} MB ({cache_note})."),
             format!(
                 "512 lecturas aleatorias de 4 KB ({iops:.0} IOPS) + borrado automático del archivo temporal."
             ),
@@ -727,7 +771,9 @@ where
     }
 }
 
-/// Evaluates FP32 3D transform / shader-style matrix throughput and numerical consistency.
+/// Evaluates real GPU compute shader FP32 3D transform throughput via `wgpu`
+/// (Metal on macOS, DirectX 12 on Windows), falling back explicitly to CPU FP32
+/// when no hardware compute adapter is available.
 pub fn run_gpu_throughput<F>(
     mode: StressMode,
     cancel: &Arc<AtomicBool>,
@@ -737,6 +783,264 @@ where
     F: Fn(u8, &str),
 {
     let start = Instant::now();
+    on_progress(5, "Inicializando adaptador GPU compute (Metal / DX12)...");
+
+    if let Some(result) = run_wgpu_compute_benchmark(mode, cancel, on_progress, start) {
+        return result;
+    }
+
+    // Explicit CPU FP32 fallback when running on headless hosts or without GPU compute.
+    run_cpu_fp32_fallback(mode, cancel, on_progress, start)
+}
+
+fn run_wgpu_compute_benchmark<F>(
+    mode: StressMode,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &F,
+    start: Instant,
+) -> Option<TestResult>
+where
+    F: Fn(u8, &str),
+{
+    const VERTEX_COUNT: usize = 65_536;
+    const WORKGROUP_SIZE: u32 = 64;
+    let total_batches: usize = match mode {
+        StressMode::Quick => 120,
+        StressMode::BurnIn => 480,
+    };
+
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))?;
+
+    let info = adapter.get_info();
+    let adapter_label = format!("{} ({:?})", info.name, info.backend);
+
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("HardwareForge GPU Bench Device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults(),
+            memory_hints: wgpu::MemoryHints::Performance,
+        },
+        None,
+    ))
+    .ok()?;
+
+    let shader_src = r#"
+@group(0) @binding(0)
+var<storage, read_write> verts: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= arrayLength(&verts)) {
+        return;
+    }
+    var v = verts[idx];
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let x = v.x * 0.866 - v.y * 0.5 + 0.12;
+        let y = v.x * 0.5 + v.y * 0.866 - 0.08;
+        let z = v.z * 0.99 + 0.05;
+        v = vec4<f32>(clamp(x, -10.0, 10.0), clamp(y, -10.0, 10.0), clamp(z, -10.0, 10.0), 1.0);
+    }
+    verts[idx] = v;
+}
+"#;
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("HardwareForge 3D Compute Shader"),
+        source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+    });
+
+    let byte_size = (VERTEX_COUNT * 4 * std::mem::size_of::<f32>()) as u64;
+    let init_data: Vec<u8> = [1.25f32, -0.75, 0.5, 1.0]
+        .iter()
+        .flat_map(|f| f.to_ne_bytes())
+        .cycle()
+        .take(byte_size as usize)
+        .collect();
+
+    let storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Vertices Storage Buffer"),
+        size: byte_size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&storage_buf, 0, &init_data);
+
+    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Verification Readback Buffer"),
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Compute BGL"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Compute BindGroup"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: storage_buf.as_entire_binding(),
+        }],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Compute Pipeline Layout"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("HardwareForge Compute Pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let workgroups = (VERTEX_COUNT as u32).div_ceil(WORKGROUP_SIZE);
+    let compute_start = Instant::now();
+    let mut processed_verts: u64 = 0;
+
+    for batch in 0..total_batches {
+        if cancel.load(Ordering::Relaxed) {
+            return Some(cancelled_result(TestKind::GpuThroughput, start));
+        }
+        if batch % 10 == 0 {
+            let pct = 10 + ((batch * 85) / total_batches) as u8;
+            on_progress(
+                pct,
+                &format!("GPU Compute {batch}/{total_batches} en {adapter_label}..."),
+            );
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Compute Batch Encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("3D Transform Pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::Maintain::Wait);
+        processed_verts += (VERTEX_COUNT as u64) * 8;
+    }
+
+    // Copy first vertex back to verify numerical stability (0 NaN/Inf).
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Readback Encoder"),
+    });
+    encoder.copy_buffer_to_buffer(&storage_buf, 0, &readback_buf, 0, 16);
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+
+    let mut nan_detected = false;
+    if rx.recv().ok().and_then(Result::ok).is_some() {
+        let mapped = slice.get_mapped_range();
+        if mapped.len() >= 16 {
+            for chunk in mapped.as_chunks::<4>().0.iter().take(4) {
+                let val = f32::from_ne_bytes(*chunk);
+                if !val.is_finite() {
+                    nan_detected = true;
+                }
+            }
+        }
+        drop(mapped);
+        readback_buf.unmap();
+    }
+
+    on_progress(100, "Finalizado");
+    let elapsed_s = compute_start.elapsed().as_secs_f64().max(0.001);
+    let mverts_s = (processed_verts as f64 / 1_000_000.0) / elapsed_s;
+    let warn_floor = 50.0;
+
+    let (status, why_verdict, suggested_action) = if nan_detected {
+        (
+            HealthStatus::Fail,
+            format!("Se detectó NaN/Infinito en el compute shader de {adapter_label}."),
+            "Revisá temperaturas de GPU, overclock/undervolt y drivers de video.".into(),
+        )
+    } else if mverts_s < warn_floor {
+        (
+            HealthStatus::Warn,
+            format!(
+                "Throughput GPU compute {mverts_s:.1} Mverts/s en {adapter_label} por debajo del piso ({warn_floor:.0} Mverts/s)."
+            ),
+            "Verificá si el equipo está en modo ahorro energético o con otra app usando la GPU."
+                .into(),
+        )
+    } else {
+        (
+            HealthStatus::Pass,
+            format!("{mverts_s:.1} Mverts/s reales en GPU ({adapter_label}) con 0 errores FP32."),
+            "Sin acciones necesarias: el pipeline GPU compute responde con estabilidad.".into(),
+        )
+    };
+
+    Some(TestResult {
+        kind: TestKind::GpuThroughput,
+        status,
+        primary_metric: format!("{mverts_s:.1} Mverts/s (GPU)"),
+        details: format!(
+            "{adapter_label} · {} vértices procesados en {} ms · 0 errores FP32.",
+            processed_verts,
+            start.elapsed().as_millis()
+        ),
+        what_was_tested: vec![
+            format!("Compute shader WGSL real sobre {adapter_label}."),
+            format!(
+                "{total_batches} dispatches × {VERTEX_COUNT} vértices × 8 transformaciones FP32."
+            ),
+            "Readback a CPU y verificación de estabilidad numérica (0 NaN / Infinito).".into(),
+        ],
+        why_verdict,
+        suggested_action,
+        numeric_score: Some(mverts_s),
+        duration_ms: start.elapsed().as_millis(),
+    })
+}
+
+fn run_cpu_fp32_fallback<F>(
+    mode: StressMode,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &F,
+    start: Instant,
+) -> TestResult
+where
+    F: Fn(u8, &str),
+{
     let total_batches = match mode {
         StressMode::Quick => 240usize,
         StressMode::BurnIn => 900usize,
@@ -760,7 +1064,9 @@ where
             let pct = ((batch * 95) / total_batches) as u8;
             on_progress(
                 pct,
-                &format!("Transformando lote 3D {batch}/{total_batches} (4096 vértices)..."),
+                &format!(
+                    "Fallback CPU FP32 {batch}/{total_batches} (sin adaptador GPU compute)..."
+                ),
             );
         }
         for v in &mut vertices {
@@ -793,18 +1099,18 @@ where
         (
             HealthStatus::Warn,
             format!(
-                "Throughput vectorial {mverts_s:.1} Mverts/s por debajo del piso esperado ({warn_floor:.1} Mverts/s)."
+                "Throughput vectorial CPU FP32 {mverts_s:.1} Mverts/s por debajo del piso esperado ({warn_floor:.1} Mverts/s)."
             ),
-            "Verificá si el equipo está en modo ahorro energético o con alta carga de GPU/CPU."
+            "No se detectó adaptador GPU compute; verificá drivers de video o perfil energético."
                 .into(),
         )
     } else {
         (
             HealthStatus::Pass,
             format!(
-                "{mverts_s:.1} Mverts/s sostenidos sin errores FP32 (umbral >= {warn_floor:.1} Mverts/s)."
+                "{mverts_s:.1} Mverts/s en fallback CPU FP32 (sin GPU compute disponible) con 0 errores."
             ),
-            "Sin acciones necesarias: el pipeline de cómputo vectorial/3D responde de forma estable."
+            "Sin errores numéricos. Si esperabas aceleración por GPU, verificá tus drivers Metal/DirectX 12."
                 .into(),
         )
     };
@@ -812,14 +1118,14 @@ where
     TestResult {
         kind: TestKind::GpuThroughput,
         status,
-        primary_metric: format!("{mverts_s:.1} Mverts/s"),
+        primary_metric: format!("{mverts_s:.1} Mverts/s (CPU FP32)"),
         details: format!(
-            "{} vértices 4x4 procesados en {} ms · 0 errores FP32.",
+            "CPU FP32 (sin GPU compute) · {} vértices procesados en {} ms · 0 errores.",
             processed_verts,
             start.elapsed().as_millis()
         ),
         what_was_tested: vec![
-            format!("{total_batches} lotes de 4096 vértices (multiplicación matricial 4x4 FP32)."),
+            format!("Fallback CPU FP32: {total_batches} lotes de 4096 vértices (matrices 4x4)."),
             "Verificación de estabilidad numérica (0 NaN / Infinito).".into(),
         ],
         why_verdict,

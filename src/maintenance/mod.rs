@@ -66,12 +66,16 @@ pub fn list_startup_items() -> Vec<StartupItem> {
 pub fn set_startup_item_enabled(id: &str, enabled: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        toggle_macos_launch_agent(
-            id,
-            enabled,
-            &macos_agents_dir(),
-            &macos_disabled_agents_dir(),
-        )
+        let enabled_dir = macos_agents_dir();
+        let disabled_dir = macos_disabled_agents_dir();
+        if !enabled {
+            sync_macos_launchctl(&enabled_dir.join(id), false);
+        }
+        toggle_macos_launch_agent(id, enabled, &enabled_dir, &disabled_dir)?;
+        if enabled {
+            sync_macos_launchctl(&enabled_dir.join(id), true);
+        }
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -84,13 +88,16 @@ pub fn set_startup_item_enabled(id: &str, enabled: bool) -> Result<()> {
     }
 }
 
+/// Maximum directory recursion depth shared by both scanner and cleaner.
+const TEMP_SCAN_DEPTH: usize = 2;
+
 /// Scans safe temporary directories and reports exact reclaimable space.
 pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
     let mut targets = Vec::new();
 
     // 1. OS user temp directory (always safe, locked files are skipped).
     let sys_tmp = std::env::temp_dir();
-    let (bytes, count) = measure_dir_shallow(&sys_tmp, 2);
+    let (bytes, count) = measure_dir_shallow(&sys_tmp, TEMP_SCAN_DEPTH);
     targets.push(TempCacheTarget {
         id: "os-temp".into(),
         label: "Archivos temporales del usuario (TEMP)".into(),
@@ -99,16 +106,54 @@ pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
         file_count: count,
     });
 
-    // 2. macOS DiagnosticReports / Crash logs (safe diagnostic logs).
+    // 2. macOS DiagnosticReports / Crash logs and Homebrew cache.
     #[cfg(target_os = "macos")]
     if let Some(home) = dirs::home_dir() {
         let diag = home.join("Library/Logs/DiagnosticReports");
         if diag.exists() {
-            let (b, c) = measure_dir_shallow(&diag, 2);
+            let (b, c) = measure_dir_shallow(&diag, TEMP_SCAN_DEPTH);
             targets.push(TempCacheTarget {
                 id: "macos-diag-logs".into(),
                 label: "Reportes de diagnóstico y crash logs (macOS)".into(),
                 path: diag,
+                size_bytes: b,
+                file_count: c,
+            });
+        }
+        let brew_cache = home.join("Library/Caches/Homebrew");
+        if brew_cache.exists() {
+            let (b, c) = measure_dir_shallow(&brew_cache, TEMP_SCAN_DEPTH);
+            targets.push(TempCacheTarget {
+                id: "macos-brew-cache".into(),
+                label: "Caché de descargas de Homebrew".into(),
+                path: brew_cache,
+                size_bytes: b,
+                file_count: c,
+            });
+        }
+    }
+
+    // 3. Windows DirectX shader cache and user CrashDumps.
+    #[cfg(target_os = "windows")]
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        let d3d = local_app_data.join("D3DSCache");
+        if d3d.exists() {
+            let (b, c) = measure_dir_shallow(&d3d, TEMP_SCAN_DEPTH);
+            targets.push(TempCacheTarget {
+                id: "win-d3d-cache".into(),
+                label: "Caché de shaders DirectX (D3DSCache)".into(),
+                path: d3d,
+                size_bytes: b,
+                file_count: c,
+            });
+        }
+        let dumps = local_app_data.join("CrashDumps");
+        if dumps.exists() {
+            let (b, c) = measure_dir_shallow(&dumps, TEMP_SCAN_DEPTH);
+            targets.push(TempCacheTarget {
+                id: "win-crash-dumps".into(),
+                label: "Volcados de errores locales (CrashDumps)".into(),
+                path: dumps,
                 size_bytes: b,
                 file_count: c,
             });
@@ -118,7 +163,8 @@ pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
     targets
 }
 
-/// Safely removes regular files inside `dir`, skipping any locked/in-use files.
+/// Safely removes regular files inside `dir` up to `TEMP_SCAN_DEPTH`, skipping
+/// symlinks and locked/in-use files, and pruning now-empty subdirectories.
 pub fn clean_temp_dir(dir: &Path) -> Result<CleanReport> {
     if !dir.exists() {
         return Ok(CleanReport {
@@ -128,32 +174,45 @@ pub fn clean_temp_dir(dir: &Path) -> Result<CleanReport> {
         });
     }
 
-    let mut freed_bytes = 0u64;
-    let mut removed_files = 0usize;
-    let mut skipped_locked = 0usize;
+    let mut report = CleanReport {
+        freed_bytes: 0,
+        removed_files: 0,
+        skipped_locked: 0,
+    };
+    clean_dir_shallow(dir, TEMP_SCAN_DEPTH, &mut report)?;
+    Ok(report)
+}
 
+fn clean_dir_shallow(dir: &Path, max_depth: usize, report: &mut CleanReport) -> Result<()> {
+    if max_depth == 0 || !dir.exists() {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)
         .with_context(|| format!("No se pudo leer {}", dir.display()))?
         .flatten()
     {
         let path = entry.path();
-        if path.is_file() {
-            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            let len = meta.len();
             match fs::remove_file(&path) {
                 Ok(()) => {
-                    freed_bytes += len;
-                    removed_files += 1;
+                    report.freed_bytes += len;
+                    report.removed_files += 1;
                 }
-                Err(_) => skipped_locked += 1,
+                Err(_) => report.skipped_locked += 1,
             }
+        } else if meta.is_dir() && max_depth > 1 {
+            let _ = clean_dir_shallow(&path, max_depth - 1, report);
+            let _ = fs::remove_dir(&path); // Only succeeds if empty.
         }
     }
-
-    Ok(CleanReport {
-        freed_bytes,
-        removed_files,
-        skipped_locked,
-    })
+    Ok(())
 }
 
 fn measure_dir_shallow(dir: &Path, max_depth: usize) -> (u64, usize) {
@@ -165,7 +224,10 @@ fn measure_dir_shallow(dir: &Path, max_depth: usize) -> (u64, usize) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
                 if meta.is_file() {
                     bytes += meta.len();
                     count += 1;
@@ -192,6 +254,30 @@ fn macos_disabled_agents_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("Library/LaunchAgents.disabled")
+}
+
+/// Best-effort `launchctl bootout`/`bootstrap` so toggling a LaunchAgent takes
+/// effect immediately in the current macOS GUI session.
+#[cfg(target_os = "macos")]
+fn sync_macos_launchctl(plist_path: &Path, enable: bool) {
+    use std::process::Command;
+    if !plist_path.exists() {
+        return;
+    }
+    let uid_out = Command::new("id").arg("-u").output().ok();
+    let Some(uid) = uid_out
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let domain = format!("gui/{uid}");
+    let action = if enable { "bootstrap" } else { "bootout" };
+    let _ = Command::new("launchctl")
+        .args([action, &domain])
+        .arg(plist_path)
+        .output();
 }
 
 /// Lists LaunchAgents from `enabled_dir` and `disabled_dir` (also used in tests).
@@ -242,6 +328,18 @@ pub fn toggle_macos_launch_agent(
 }
 
 #[cfg(target_os = "windows")]
+fn windows_startup_folder() -> Option<PathBuf> {
+    dirs::config_dir()
+        .map(|roaming| roaming.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_disabled_startup_folder() -> Option<PathBuf> {
+    dirs::config_dir()
+        .map(|roaming| roaming.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup.disabled"))
+}
+
+#[cfg(target_os = "windows")]
 fn list_windows_startup_items() -> Vec<StartupItem> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -249,45 +347,87 @@ fn list_windows_startup_items() -> Vec<StartupItem> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
 $res = @()
-foreach ($entry in @(
-  @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Enabled = $true },
-  @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\HardwareForgeDisabledRun'; Enabled = $false }
-)) {
-  if (Test-Path $entry.Path) {
-    $props = Get-ItemProperty -Path $entry.Path
-    foreach ($p in $props.PSObject.Properties) {
-      if ($p.Name -notlike 'PS*') {
-        $res += @{ id = "$($p.Name)"; name = "$($p.Name)"; detail = "$($p.Value)"; enabled = $entry.Enabled }
+$approvedPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+$approvedProps = if (Test-Path $approvedPath) { Get-ItemProperty -Path $approvedPath -ErrorAction SilentlyContinue } else { $null }
+
+$runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if (Test-Path $runPath) {
+  $props = Get-ItemProperty -Path $runPath
+  foreach ($p in $props.PSObject.Properties) {
+    if ($p.Name -notlike 'PS*') {
+      $isEnabled = $true
+      if ($approvedProps -and ($approvedProps.PSObject.Properties.Name -contains $p.Name)) {
+        $bytes = $approvedProps.($p.Name)
+        if ($bytes -is [byte[]] -and $bytes.Length -gt 0 -and ($bytes[0] -eq 3 -or $bytes[0] -eq 1)) {
+          $isEnabled = $false
+        }
       }
+      $res += @{ id = "$($p.Name)"; name = "$($p.Name)"; detail = "$($p.Value)"; enabled = $isEnabled }
+    }
+  }
+}
+
+$legacyDisabled = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\HardwareForgeDisabledRun'
+if (Test-Path $legacyDisabled) {
+  $props = Get-ItemProperty -Path $legacyDisabled
+  foreach ($p in $props.PSObject.Properties) {
+    if ($p.Name -notlike 'PS*') {
+      $res += @{ id = "legacy:$($p.Name)"; name = "$($p.Name)"; detail = "$($p.Value)"; enabled = $false }
     }
   }
 }
 $res | ConvertTo-Json -Compress
 "#;
 
-    let out = Command::new("powershell")
+    let mut items = Vec::new();
+    if let Ok(out) = Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output();
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "null" {
+            if trimmed.starts_with('[') {
+                items.extend(serde_json::from_str::<Vec<StartupItem>>(trimmed).unwrap_or_default());
+            } else if let Ok(item) = serde_json::from_str::<StartupItem>(trimmed) {
+                items.push(item);
+            }
+        }
+    }
 
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    // Also include shell:Startup folder shortcuts/scripts.
+    for (dir_opt, enabled) in [
+        (windows_startup_folder(), true),
+        (windows_disabled_startup_folder(), false),
+    ] {
+        if let Some(dir) = dir_opt
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                    && !fname.eq_ignore_ascii_case("desktop.ini")
+                {
+                    items.push(StartupItem {
+                        id: format!("folder:{fname}"),
+                        name: fname.to_string(),
+                        detail: path.display().to_string(),
+                        enabled,
+                    });
+                }
+            }
+        }
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Vec::new();
-    }
-    if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<StartupItem>>(trimmed).unwrap_or_default()
-    } else {
-        serde_json::from_str::<StartupItem>(trimmed)
-            .map(|item| vec![item])
-            .unwrap_or_default()
-    }
+
+    items.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    items
 }
 
 #[cfg(target_os = "windows")]
@@ -295,30 +435,60 @@ fn toggle_windows_startup_item(id: &str, enable: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    if let Some(fname) = id.strip_prefix("folder:") {
+        let enabled_dir = windows_startup_folder()
+            .context("No se pudo localizar la carpeta shell:Startup de Windows")?;
+        let disabled_dir = windows_disabled_startup_folder()
+            .context("No se pudo localizar la carpeta Startup.disabled de Windows")?;
+        let (src_dir, dst_dir) = if enable {
+            (disabled_dir, enabled_dir)
+        } else {
+            (enabled_dir, disabled_dir)
+        };
+        fs::create_dir_all(&dst_dir)?;
+        let src = src_dir.join(fname);
+        let dst = dst_dir.join(fname);
+        if src.exists() {
+            fs::rename(&src, &dst)?;
+        }
+        return Ok(());
+    }
+
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(legacy_name) = id.strip_prefix("legacy:") {
+        let escaped = legacy_name.replace('\'', "''");
+        let script = format!(
+            "$src = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun'; \
+             $dst = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'; \
+             $val = (Get-ItemProperty -Path $src -Name '{escaped}' -ErrorAction Stop).'{escaped}'; \
+             Set-ItemProperty -Path $dst -Name '{escaped}' -Value $val; \
+             Remove-ItemProperty -Path $src -Name '{escaped}'"
+        );
+        let status = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .status()
+            .context("No se pudo restaurar la entrada de inicio heredada en Windows")?;
+        if !status.success() {
+            anyhow::bail!("PowerShell devolvió error al restaurar '{legacy_name}'");
+        }
+        return Ok(());
+    }
+
+    // Standard Windows Task Manager StartupApproved\Run binary toggle (0x02 enabled, 0x03 disabled).
     let escaped = id.replace('\'', "''");
-    let (src, dst) = if enable {
-        (
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun",
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        )
-    } else {
-        (
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-            "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\HardwareForgeDisabledRun",
-        )
-    };
+    let flag_byte = if enable { 2 } else { 3 };
     let script = format!(
-        "if (-not (Test-Path '{dst}')) {{ New-Item -Path '{dst}' -Force | Out-Null }}; \
-         $val = (Get-ItemProperty -Path '{src}' -Name '{escaped}' -ErrorAction Stop).'{escaped}'; \
-         Set-ItemProperty -Path '{dst}' -Name '{escaped}' -Value $val; \
-         Remove-ItemProperty -Path '{src}' -Name '{escaped}'"
+        "$ap = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'; \
+         if (-not (Test-Path $ap)) {{ New-Item -Path $ap -Force | Out-Null }}; \
+         $bytes = [byte[]]({flag_byte},0,0,0,0,0,0,0,0,0,0,0); \
+         Set-ItemProperty -Path $ap -Name '{escaped}' -Type Binary -Value $bytes"
     );
     let status = Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
-        .context("No se pudo actualizar la entrada de inicio en Windows")?;
+        .context("No se pudo actualizar StartupApproved en Windows")?;
     if !status.success() {
         anyhow::bail!("PowerShell devolvió error al cambiar el estado de '{id}'");
     }
@@ -353,13 +523,20 @@ mod tests {
     }
 
     #[test]
-    fn clean_temp_dir_removes_files_and_reports_freed_bytes() {
+    fn clean_temp_dir_matches_measured_depth_and_removes_empty_subdirs() {
         let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("nested");
+        fs::create_dir_all(&sub).unwrap();
         fs::write(dir.path().join("a.tmp"), vec![1u8; 4096]).unwrap();
-        fs::write(dir.path().join("b.tmp"), vec![2u8; 2048]).unwrap();
+        fs::write(sub.join("b.tmp"), vec![2u8; 2048]).unwrap();
+
+        let (measured_bytes, measured_count) = measure_dir_shallow(dir.path(), TEMP_SCAN_DEPTH);
+        assert_eq!(measured_count, 2);
+        assert_eq!(measured_bytes, 6144);
 
         let report = clean_temp_dir(dir.path()).unwrap();
-        assert_eq!(report.removed_files, 2);
-        assert_eq!(report.freed_bytes, 6144);
+        assert_eq!(report.removed_files, measured_count);
+        assert_eq!(report.freed_bytes, measured_bytes);
+        assert!(!sub.exists());
     }
 }

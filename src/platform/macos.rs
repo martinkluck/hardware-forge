@@ -51,7 +51,7 @@ impl SystemAdapter for MacOsAdapter {
         } else {
             "disabled".to_string()
         };
-        let foreground_priority = if power_mode == "high_performance" {
+        let foreground_priority = if parse_pmset_numeric(&pmset, "womp").unwrap_or(0) == 1 {
             "foreground".to_string()
         } else {
             "balanced".to_string()
@@ -251,7 +251,10 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Ajustar TCP delayed_ack -> {}", delayed_ack),
+                description: format!(
+                    "Ajustar TCP delayed_ack -> {} (vigente hasta reinicio)",
+                    delayed_ack
+                ),
                 command_preview: format!("sysctl -w net.inet.tcp.delayed_ack={}", delayed_ack),
                 requires_elevation: true,
             }
@@ -362,13 +365,39 @@ fn parse_dns_servers(raw: &str) -> String {
 
 fn read_macos_gpu() -> Option<String> {
     let out = run_stdout("system_profiler", &["SPDisplaysDataType"])?;
+    let mut gpus: Vec<String> = Vec::new();
+    let mut current_model: Option<String> = None;
+    let mut current_cores: Option<String> = None;
+
+    let flush =
+        |model: &mut Option<String>, cores: &mut Option<String>, out_list: &mut Vec<String>| {
+            if let Some(m) = model.take() {
+                if let Some(c) = cores.take() {
+                    out_list.push(format!("{m} ({c} núcleos)"));
+                } else {
+                    out_list.push(m);
+                }
+            } else {
+                cores.take();
+            }
+        };
+
     for line in out.lines() {
         let trimmed = line.trim();
         if let Some(model) = trimmed.strip_prefix("Chipset Model:") {
-            return Some(model.trim().to_string());
+            flush(&mut current_model, &mut current_cores, &mut gpus);
+            current_model = Some(model.trim().to_string());
+        } else if let Some(cores) = trimmed.strip_prefix("Total Number of Cores:") {
+            current_cores = Some(cores.trim().to_string());
         }
     }
-    None
+    flush(&mut current_model, &mut current_cores, &mut gpus);
+
+    if gpus.is_empty() {
+        None
+    } else {
+        Some(gpus.join(" + "))
+    }
 }
 
 fn read_macos_battery() -> Option<String> {
@@ -425,8 +454,23 @@ fn parse_ioreg_u64(raw: &str, key: &str) -> Option<u64> {
     None
 }
 
+fn detect_default_route_interface() -> Option<String> {
+    let out = run_stdout("route", &["-n", "get", "default"])?;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(iface) = trimmed.strip_prefix("interface:") {
+            let iface = iface.trim();
+            if !iface.is_empty() {
+                return Some(iface.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn read_macos_link_speed() -> Option<String> {
-    let out = run_stdout("ifconfig", &["en0"])?;
+    let iface = detect_default_route_interface().unwrap_or_else(|| "en0".to_string());
+    let out = run_stdout("ifconfig", &[&iface])?;
     let mut media = None;
     let mut active = false;
     for line in out.lines() {
@@ -438,22 +482,38 @@ fn read_macos_link_speed() -> Option<String> {
             media = Some(m.trim().to_string());
         }
     }
-    let service = detect_primary_network_service().unwrap_or_else(|| "en0".into());
+    let service = detect_primary_network_service().unwrap_or_else(|| iface.clone());
     if active {
         if let Some(m) = media {
-            return Some(format!("{service} · {m}"));
+            return Some(format!("{service} ({iface}) · {m}"));
         }
-        return Some(format!("{service} · Activa"));
+        return Some(format!("{service} ({iface}) · Activa"));
     }
-    Some(format!("{service} · Conectada"))
+    Some(format!("{service} ({iface}) · Conectada"))
+}
+
+fn detect_root_disk_whole() -> Option<String> {
+    let root_info = run_stdout("diskutil", &["info", "/"])?;
+    for line in root_info.lines() {
+        let trimmed = line.trim();
+        if let Some(whole) = trimmed.strip_prefix("Part of Whole:") {
+            let w = whole.trim();
+            if !w.is_empty() {
+                return Some(w.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn read_macos_smart() -> Option<String> {
-    let info = run_stdout("diskutil", &["info", "disk0"])?;
+    let target_disk = detect_root_disk_whole().unwrap_or_else(|| "disk0".to_string());
+    let info = run_stdout("diskutil", &["info", &target_disk])
+        .or_else(|| run_stdout("diskutil", &["info", "disk0"]))?;
     for line in info.lines() {
         let trimmed = line.trim();
         if let Some(status) = trimmed.strip_prefix("SMART Status:") {
-            return Some(format!("SMART {}", status.trim()));
+            return Some(format!("SMART {} ({})", status.trim(), target_disk));
         }
     }
     None
@@ -461,13 +521,22 @@ fn read_macos_smart() -> Option<String> {
 
 fn read_macos_ram_type() -> Option<String> {
     let info = run_stdout("system_profiler", &["SPHardwareDataType"])?;
+    let mut chip = None;
+    let mut mem = None;
     for line in info.lines() {
         let trimmed = line.trim();
-        if let Some(chip) = trimmed.strip_prefix("Chip:") {
-            return Some(format!("Memoria Unificada · {}", chip.trim()));
+        if let Some(c) = trimmed.strip_prefix("Chip:") {
+            chip = Some(c.trim().to_string());
+        } else if let Some(m) = trimmed.strip_prefix("Memory:") {
+            mem = Some(m.trim().to_string());
         }
     }
-    None
+    match (chip, mem) {
+        (Some(c), Some(m)) => Some(format!("Memoria Unificada ({m}) · {c}")),
+        (Some(c), None) => Some(format!("Memoria Unificada · {c}")),
+        (None, Some(m)) => Some(format!("Memoria del sistema ({m})")),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -482,10 +551,33 @@ Currently in use:
  displaysleep         15
  powernap             0
  lowpowermode         1
+ womp                 1
 ";
         assert_eq!(parse_pmset_power_mode(sample), "low_power");
         assert_eq!(parse_pmset_numeric(sample, "displaysleep"), Some(15));
         assert_eq!(parse_pmset_numeric(sample, "powernap"), Some(0));
+        assert_eq!(parse_pmset_numeric(sample, "womp"), Some(1));
+    }
+
+    #[test]
+    fn foreground_priority_command_matches_womp_setting() {
+        let fg = SettingChange {
+            key: SettingKey::ForegroundPriority,
+            previous_value: "balanced".into(),
+            target_value: "foreground".into(),
+            network_service: "Wi-Fi".into(),
+        };
+        let cmd = command_for_change(&fg);
+        assert_eq!(cmd.command_preview, "pmset -c womp 1");
+        assert!(cmd.requires_elevation);
+
+        let bal = SettingChange {
+            key: SettingKey::ForegroundPriority,
+            previous_value: "foreground".into(),
+            target_value: "balanced".into(),
+            network_service: "Wi-Fi".into(),
+        };
+        assert_eq!(command_for_change(&bal).command_preview, "pmset -c womp 0");
     }
 
     #[test]

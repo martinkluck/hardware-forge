@@ -27,9 +27,23 @@ sha2 = "0.10"
 hex = "0.4"
 self-replace = "1.5"
 
+# Secure OS credential storage (macOS Keychain / Windows Credential Manager)
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
+
+# Real GPU compute shader benchmarking (Metal on macOS, DX12 on Windows)
+wgpu = { version = "24", default-features = false, features = ["wgsl"] }
+pollster = "0.4"
+
 # Error handling and structured diagnostics
 anyhow = "1.0"
 thiserror = "2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+wgpu = { version = "24", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 
 [dev-dependencies]
 tempfile = "3.15"

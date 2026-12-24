@@ -33,6 +33,10 @@ struct WinStateJson {
     game_mode: Option<u32>,
     #[serde(default)]
     priority: Option<u32>,
+    #[serde(default)]
+    eee: Option<String>,
+    #[serde(default)]
+    int_mod: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -61,6 +65,13 @@ impl SystemAdapter for WindowsAdapter {
         let scheme_out = run_stdout("powercfg", &["/getactivescheme"]).unwrap_or_default();
         let power_mode = parse_windows_power_scheme(&scheme_out);
 
+        let ac_sleep_out = run_stdout(
+            "powercfg",
+            &["/query", "SCHEME_CURRENT", "SUB_VIDEO", "VIDEOIDLE"],
+        )
+        .unwrap_or_default();
+        let ac_sleep_minutes = parse_powercfg_ac_minutes(&ac_sleep_out).unwrap_or(15);
+
         // Single consolidated PowerShell call returning JSON (avoids 4x cold-start overhead).
         let ps_script = r#"
 $iface = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1 -ExpandProperty Name)
@@ -69,7 +80,12 @@ $dnsList = (Get-DnsClientServerAddress -InterfaceAlias $iface -AddressFamily IPv
 $dns = if ($dnsList) { $dnsList -join ', ' } else { '' }
 $gm = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name 'AutoGameModeEnabled' -ErrorAction SilentlyContinue).AutoGameModeEnabled
 $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -Name 'Win32PrioritySeparation' -ErrorAction SilentlyContinue).Win32PrioritySeparation
-@{ iface = "$iface"; dns = "$dns"; game_mode = $gm; priority = $pr } | ConvertTo-Json -Compress
+$adv = @(Get-NetAdapterAdvancedProperty -Name $iface -ErrorAction SilentlyContinue)
+$eeeProp = $adv | Where-Object { $_.RegistryKeyword -in @('*EEE', 'EEELinkAdvertisement', 'EEE') } | Select-Object -First 1
+$eee = if ($eeeProp) { "$($eeeProp.RegistryValue)" } else { $null }
+$imProp = $adv | Where-Object { $_.RegistryKeyword -eq '*InterruptModeration' } | Select-Object -First 1
+$im = if ($imProp) { "$($imProp.RegistryValue)" } else { $null }
+@{ iface = "$iface"; dns = "$dns"; game_mode = $gm; priority = $pr; eee = $eee; int_mod = $im } | ConvertTo-Json -Compress
 "#;
 
         let parsed: WinStateJson = run_ps(ps_script)
@@ -96,15 +112,23 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
         } else {
             "balanced".to_string()
         };
+        let network_power_saving = match parsed.eee.as_deref().map(str::trim) {
+            Some("0") => "disabled".to_string(),
+            _ => "enabled".to_string(),
+        };
+        let network_low_latency = match parsed.int_mod.as_deref().map(str::trim) {
+            Some("0") => "optimized".to_string(),
+            _ => "default".to_string(),
+        };
 
         Ok(SystemSettingsState {
             platform: PlatformKind::Windows,
             primary_network_service,
             power_mode,
-            ac_sleep_minutes: 15,
+            ac_sleep_minutes,
             dns_servers,
-            network_power_saving: "enabled".to_string(),
-            network_low_latency: "default".to_string(),
+            network_power_saving,
+            network_low_latency,
             game_mode,
             foreground_priority,
         })
@@ -112,16 +136,44 @@ $pr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityCo
 
     fn read_hardware_extras(&self) -> HardwareExtras {
         let ps_script = r#"
-$gpu = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Name)
+$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name })
+$filteredGpus = @($gpus | Where-Object { $_.Name -notlike '*Basic Display*' })
+if ($filteredGpus.Count -gt 0) { $gpus = $filteredGpus }
+$gpuNames = @($gpus | ForEach-Object {
+  $vram = if ($_.AdapterRAM -and $_.AdapterRAM -gt 0) {
+    $gb = [math]::Round($_.AdapterRAM / 1GB, 1)
+    if ($gb -ge 0.5) { " ($gb GB)" } else { '' }
+  } else { '' }
+  "$($_.Name)$vram"
+} | Select-Object -Unique)
+$gpu = $gpuNames -join ' + '
+
 $disk = (Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty HealthStatus)
-$batt = (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty EstimatedChargeRemaining)
+
+$battObj = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+$battParts = @()
+if ($battObj -and $null -ne $battObj.EstimatedChargeRemaining) {
+  $battParts += "$($battObj.EstimatedChargeRemaining)%"
+  $designCap = (Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DesignedCapacity)
+  $fullCap = (Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullChargedCapacity)
+  if ($designCap -and $fullCap -and $designCap -gt 0) {
+    $health = [math]::Min(100, [math]::Round(($fullCap / $designCap) * 100))
+    $battParts += "Salud $health%"
+  }
+  $cycles = (Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty CycleCount)
+  if ($cycles -and $cycles -gt 0) {
+    $battParts += "$cycles ciclos"
+  }
+}
+$batt = $battParts -join ' · '
+
 $ram = (Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Speed)
 $net = (Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | Select-Object -First 1)
 $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
 @{
-  gpu = if ($gpu) { "$gpu" } else { '' }
+  gpu = "$gpu"
   disk = if ($disk) { "SMART $disk" } else { '' }
-  battery = if ($batt) { "$batt%" } else { '' }
+  battery = "$batt"
   ram = if ($ram) { "$ram MHz" } else { '' }
   link_speed = "$link"
 } | ConvertTo-Json -Compress
@@ -159,29 +211,55 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
             });
         }
 
-        let script_path =
-            std::env::temp_dir().join(format!("hardware-forge-apply-{}.ps1", std::process::id()));
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("hardware-forge-apply-{pid}.ps1"));
+        let out_log = std::env::temp_dir().join(format!("hardware-forge-out-{pid}.log"));
+        let err_log = std::env::temp_dir().join(format!("hardware-forge-err-{pid}.log"));
+
         let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
-        for cmd in &plan.commands {
-            script.push_str(&cmd.command_preview);
-            script.push('\n');
+        if plan.requires_elevation {
+            let out_esc = ps_escape(&out_log.to_string_lossy());
+            let err_esc = ps_escape(&err_log.to_string_lossy());
+            script.push_str(&format!("try {{\n  $__out = & {{\n"));
+            for cmd in &plan.commands {
+                script.push_str("    ");
+                script.push_str(&cmd.command_preview);
+                script.push('\n');
+            }
+            script.push_str(&format!(
+                "  }} 2>&1 | Out-String\n  Set-Content -Path '{out_esc}' -Value $__out -Encoding UTF8\n}} catch {{\n  Set-Content -Path '{err_esc}' -Value ($_.Exception.Message) -Encoding UTF8\n  exit 1\n}}\n"
+            ));
+        } else {
+            for cmd in &plan.commands {
+                script.push_str(&cmd.command_preview);
+                script.push('\n');
+            }
         }
         fs::write(&script_path, &script)
             .with_context(|| "No se pudo crear el script temporal PowerShell")?;
 
         let output = if plan.requires_elevation {
-            let escaped = ps_escape(&script_path.to_string_lossy());
+            let script_esc = ps_escape(&script_path.to_string_lossy());
+            let launcher = format!(
+                "try {{ \
+                   $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '{script_esc}'); \
+                   $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argList; \
+                   exit $p.ExitCode \
+                 }} catch {{ \
+                   [Console]::Error.WriteLine($_.Exception.Message); \
+                   if ($_.Exception.NativeErrorCode -eq 1223) {{ exit 1223 }} else {{ exit 1 }} \
+                 }}"
+            );
+            let encoded = encode_ps_utf16_base64(&launcher);
             Command::new("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
+                    "-NonInteractive",
                     "-ExecutionPolicy",
                     "Bypass",
-                    "-Command",
-                    &format!(
-                        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'; exit $p.ExitCode",
-                        escaped
-                    ),
+                    "-EncodedCommand",
+                    &encoded,
                 ])
                 .output()
                 .with_context(|| "No se pudo solicitar elevación UAC en Windows")?
@@ -199,7 +277,26 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
                 .with_context(|| "No se pudo ejecutar PowerShell")?
         };
 
+        let captured_out = fs::read_to_string(&out_log).unwrap_or_default();
+        let captured_err = fs::read_to_string(&err_log).unwrap_or_default();
         let _ = fs::remove_file(&script_path);
+        let _ = fs::remove_file(&out_log);
+        let _ = fs::remove_file(&err_log);
+
+        let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stdout = if !captured_out.trim().is_empty() {
+            captured_out
+        } else {
+            raw_stdout
+        };
+        let stderr = if output.status.code() == Some(1223) {
+            "Elevación UAC cancelada por el usuario.".to_string()
+        } else if !captured_err.trim().is_empty() {
+            captured_err
+        } else {
+            raw_stderr
+        };
 
         Ok(ExecutionReport {
             applied_count: if output.status.success() {
@@ -207,8 +304,8 @@ $link = if ($net) { "$($net.Name) · $($net.LinkSpeed)" } else { '' }
             } else {
                 0
             },
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stdout,
+            stderr,
             succeeded: output.status.success(),
         })
     }
@@ -224,10 +321,18 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
                 "high_performance" => SCHEME_HIGH_PERFORMANCE,
                 _ => SCHEME_BALANCED,
             };
+            // On Windows 11 Modern Standby (S0ix) laptops, classic High Performance / Power Saver
+            // schemes may be absent; try duplicating if missing and fall back cleanly if S0ix blocks it.
+            let cmd = format!(
+                "$plans = (powercfg /list) -join \"`n\"; \
+                 if ($plans -notmatch '{guid}') {{ powercfg /duplicatescheme {guid} 2>$null | Out-Null }}; \
+                 powercfg /setactive {guid} 2>$null; \
+                 if ($LASTEXITCODE -ne 0) {{ powercfg /setactive {SCHEME_BALANCED} 2>$null | Out-Null }}"
+            );
             PlannedCommand {
                 key: change.key,
                 description: format!("Activar plan de energía '{}'", change.target_value),
-                command_preview: format!("powercfg /setactive {}", guid),
+                command_preview: cmd,
                 requires_elevation: true,
             }
         }
@@ -273,33 +378,40 @@ pub fn command_for_change(change: &SettingChange) -> PlannedCommand {
             }
         }
         SettingKey::NetworkPowerSaving => {
-            let val = if change.target_value == "disabled" {
-                "Disabled"
+            let reg_val = if change.target_value == "disabled" {
+                0
             } else {
-                "Enabled"
+                1
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Energy-Efficient Ethernet -> {}", val),
+                description: format!(
+                    "Energy-Efficient Ethernet (*EEE) -> {}",
+                    change.target_value
+                ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -DisplayName 'Energy-Efficient Ethernet' -DisplayValue '{}' -ErrorAction SilentlyContinue",
-                    iface, val
+                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*EEE' -RegistryValue {} -ErrorAction SilentlyContinue; \
+                     Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword 'EEELinkAdvertisement' -RegistryValue {} -ErrorAction SilentlyContinue",
+                    iface, reg_val, iface, reg_val
                 ),
                 requires_elevation: true,
             }
         }
         SettingKey::NetworkLowLatency => {
-            let val = if change.target_value == "optimized" {
-                "Disabled"
+            let reg_val = if change.target_value == "optimized" {
+                0
             } else {
-                "Enabled"
+                1
             };
             PlannedCommand {
                 key: change.key,
-                description: format!("Interrupt Moderation en adaptador -> {}", val),
+                description: format!(
+                    "Interrupt Moderation (*InterruptModeration) -> {}",
+                    change.target_value
+                ),
                 command_preview: format!(
-                    "Set-NetAdapterAdvancedProperty -Name '{}' -DisplayName 'Interrupt Moderation' -DisplayValue '{}' -ErrorAction SilentlyContinue",
-                    iface, val
+                    "Set-NetAdapterAdvancedProperty -Name '{}' -RegistryKeyword '*InterruptModeration' -RegistryValue {} -ErrorAction SilentlyContinue",
+                    iface, reg_val
                 ),
                 requires_elevation: true,
             }
@@ -366,6 +478,54 @@ fn parse_windows_power_scheme(output: &str) -> String {
     }
 }
 
+fn parse_powercfg_ac_minutes(output: &str) -> Option<u32> {
+    // Language-independent: in `powercfg /query SCHEME_CURRENT SUB_VIDEO VIDEOIDLE`,
+    // the first `0x` hex index line after the setting header is AC timeout in seconds.
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(hex_part) = trimmed.rsplit(':').next() {
+            let candidate = hex_part.trim();
+            if let Some(hex_digits) = candidate
+                .strip_prefix("0x")
+                .or_else(|| candidate.strip_prefix("0X"))
+                && hex_digits.len() <= 8
+                && let Ok(seconds) = u32::from_str_radix(hex_digits, 16)
+            {
+                return Some(seconds / 60);
+            }
+        }
+    }
+    None
+}
+
+fn encode_ps_utf16_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn ps_escape(input: &str) -> String {
     input.replace('\'', "''")
 }
@@ -388,4 +548,57 @@ fn run_ps(script: &str) -> Option<String> {
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", script],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_powercfg_ac_minutes_language_independently() {
+        let en = "\
+Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)
+  Subgroup GUID: 7516b95f-f776-4464-8c53-06167f40cc99  (Display)
+    Power Setting GUID: 3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e  (Turn off display after)
+    Current AC Power Setting Index: 0x00000384
+    Current DC Power Setting Index: 0x0000012c
+";
+        assert_eq!(parse_powercfg_ac_minutes(en), Some(15));
+
+        let es = "\
+    Índice de configuración de energía de CA actual: 0x00000708
+    Índice de configuración de energía de CC actual: 0x0000012c
+";
+        assert_eq!(parse_powercfg_ac_minutes(es), Some(30));
+    }
+
+    #[test]
+    fn network_commands_use_language_independent_registry_keywords() {
+        let eee = command_for_change(&SettingChange {
+            key: SettingKey::NetworkPowerSaving,
+            previous_value: "enabled".into(),
+            target_value: "disabled".into(),
+            network_service: "Ethernet".into(),
+        });
+        assert!(eee.command_preview.contains("-RegistryKeyword '*EEE'"));
+        assert!(eee.command_preview.contains("-RegistryValue 0"));
+
+        let im = command_for_change(&SettingChange {
+            key: SettingKey::NetworkLowLatency,
+            previous_value: "default".into(),
+            target_value: "optimized".into(),
+            network_service: "Ethernet".into(),
+        });
+        assert!(
+            im.command_preview
+                .contains("-RegistryKeyword '*InterruptModeration'")
+        );
+        assert!(im.command_preview.contains("-RegistryValue 0"));
+    }
+
+    #[test]
+    fn encodes_utf16le_base64_for_powershell() {
+        // "hi" -> UTF-16LE bytes [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
+        assert_eq!(encode_ps_utf16_base64("hi"), "aABpAA==");
+    }
 }
