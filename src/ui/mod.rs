@@ -1138,14 +1138,7 @@ impl HardwareForgeApp {
     fn open_snapshots_folder(&mut self) {
         let dir = self.optimizer.snapshots_dir().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("open").arg(&dir).spawn();
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-        }
+        let _ = crate::platform::open_in_file_manager(&dir);
     }
 
     fn cycle_custom_setting(&mut self, key: SettingKey, cx: &mut Context<Self>) {

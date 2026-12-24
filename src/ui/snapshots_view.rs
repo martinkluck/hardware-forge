@@ -1,10 +1,18 @@
 //! Automatic pre-apply snapshots and 1-click rollback history view.
 
 use super::{HardwareForgeApp, components, theme};
-use crate::i18n;
+use crate::i18n::{self, Locale};
 use crate::optimizer::ConfigSnapshot;
-use crate::platform::{SettingKey, SystemSettingsState};
+use crate::platform::{SettingKey, SystemSettingsState, open_in_file_manager};
 use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
+
+fn reveal_snapshot_label(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Es => "Revelar",
+        Locale::En => "Reveal",
+        Locale::PtBr => "Mostrar",
+    }
+}
 
 impl HardwareForgeApp {
     pub(super) fn render_snapshots(
@@ -86,6 +94,10 @@ impl HardwareForgeApp {
             for snap in snapshots {
                 let snap_clone = snap.clone();
                 let snap_id_del = snap.id.clone();
+                let snap_file_path = self
+                    .optimizer
+                    .snapshots_dir()
+                    .join(format!("{}.json", snap.id));
                 list = list.child(
                     div()
                         .w_full()
@@ -135,6 +147,27 @@ impl HardwareForgeApp {
                                 .flex()
                                 .flex_row()
                                 .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("reveal-{}", snap.id)))
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .rounded(px(5.))
+                                        .cursor_pointer()
+                                        .bg(rgb(theme::BG_CONTROL))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_HAIRLINE))
+                                        .hover(|s| s.bg(rgb(theme::BG_CONTROL_HOVER)))
+                                        .on_click(cx.listener(move |_this, _, _, _cx| {
+                                            let _ = open_in_file_manager(&snap_file_path);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                                .child(reveal_snapshot_label(locale)),
+                                        ),
+                                )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("rb-{}", snap.id)))

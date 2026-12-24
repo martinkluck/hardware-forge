@@ -100,11 +100,17 @@ impl SystemAdapter for MacOsAdapter {
     fn read_hardware_extras(&self) -> HardwareExtras {
         let gpu_summary =
             read_macos_gpu().unwrap_or_else(|| "GPU integrada / Apple Silicon".into());
-        let battery_summary =
+        let mut battery_summary =
             read_macos_battery().unwrap_or_else(|| "Alimentación AC / Sin batería".into());
+        if let Some(thermal) = read_macos_thermal_level() {
+            battery_summary = format!("{battery_summary} · {thermal}");
+        }
         let disk_health_summary =
             read_macos_smart().unwrap_or_else(|| "Verificación SMART no disponible".into());
-        let ram_details = read_macos_ram_type().unwrap_or_else(|| "Memoria del sistema".into());
+        let mut ram_details = read_macos_ram_type().unwrap_or_else(|| "Memoria del sistema".into());
+        if let Some(pressure) = read_macos_memory_pressure() {
+            ram_details = format!("{ram_details} · {pressure}");
+        }
         let link_speed_summary =
             read_macos_link_speed().unwrap_or_else(|| "Interfaz activa estándar".into());
 
@@ -674,6 +680,77 @@ fn read_macos_ram_type() -> Option<String> {
     None
 }
 
+/// Parses `memory_pressure -Q` output into a concise pressure level and free percentage.
+pub fn parse_macos_memory_pressure(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(idx) = lower.find("memory free percentage:") {
+            let rest = &trimmed[idx + "memory free percentage:".len()..];
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(pct) = digits.parse::<u32>() {
+                let pct = pct.min(100);
+                let level = if pct >= 35 {
+                    "Normal"
+                } else if pct >= 15 {
+                    "Media"
+                } else {
+                    "Crítica"
+                };
+                return Some(format!("Presión {level} ({pct}% libre)"));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `pmset -g therm` output for CPU speed limit throttling or thermal warnings.
+pub fn parse_macos_thermal_level(raw: &str) -> Option<String> {
+    let mut cpu_speed_limit: Option<u32> = None;
+    let mut thermal_warning: Option<u32> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("note:") {
+            continue;
+        }
+        if lower.contains("cpu_speed_limit")
+            && let Some((_, val)) = trimmed.split_once('=')
+            && let Ok(limit) = val.trim().parse::<u32>()
+        {
+            cpu_speed_limit = Some(limit);
+        } else if lower.contains("thermal warning level")
+            && let Some((_, val)) = trimmed.rsplit_once(':')
+            && let Ok(level) = val.trim().parse::<u32>()
+        {
+            thermal_warning = Some(level);
+        }
+    }
+
+    match (cpu_speed_limit, thermal_warning) {
+        (Some(limit), _) if limit < 100 => Some(format!("Throttling térmico (CPU {limit}%)")),
+        (_, Some(level)) if level > 0 => Some(format!("Alerta térmica (nivel {level})")),
+        (Some(limit), _) => Some(format!("Térmica Normal (CPU {limit}%)")),
+        (None, Some(0)) => Some("Térmica Normal".to_string()),
+        (None, None) => None,
+    }
+}
+
+fn read_macos_memory_pressure() -> Option<String> {
+    let out = run_stdout("memory_pressure", &["-Q"])?;
+    parse_macos_memory_pressure(&out)
+}
+
+fn read_macos_thermal_level() -> Option<String> {
+    let out = run_stdout("pmset", &["-g", "therm"])?;
+    parse_macos_thermal_level(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,6 +839,69 @@ Graphics/Displays:
         assert_eq!(
             parse_macos_gpus(sample).as_deref(),
             Some("Apple M3 Pro (18 núcleos)")
+        );
+    }
+
+    #[test]
+    fn parses_macos_memory_pressure_levels() {
+        let normal = "\
+The system has 34359738368 (2097152 pages with a page size of 16384).
+System-wide memory free percentage: 58%
+";
+        assert_eq!(
+            parse_macos_memory_pressure(normal).as_deref(),
+            Some("Presión Normal (58% libre)")
+        );
+
+        let warn = "System-wide memory free percentage: 22%\n";
+        assert_eq!(
+            parse_macos_memory_pressure(warn).as_deref(),
+            Some("Presión Media (22% libre)")
+        );
+
+        let critical = "System-wide memory free percentage: 8%\n";
+        assert_eq!(
+            parse_macos_memory_pressure(critical).as_deref(),
+            Some("Presión Crítica (8% libre)")
+        );
+
+        assert_eq!(parse_macos_memory_pressure(""), None);
+    }
+
+    #[test]
+    fn parses_macos_thermal_throttling_and_nominal_output() {
+        let nominal = "\
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+";
+        assert_eq!(parse_macos_thermal_level(nominal), None);
+
+        let throttled = "\
+Note: No thermal warning level has been recorded
+2026-05-01 12:00:00 -0300 CPU Power notify
+\tCPU_Scheduler_Limit \t= 100
+\tCPU_Available_CPUs \t= 8
+\tCPU_Speed_Limit \t= 72
+";
+        assert_eq!(
+            parse_macos_thermal_level(throttled).as_deref(),
+            Some("Throttling térmico (CPU 72%)")
+        );
+
+        let full_speed = "\
+2026-05-01 12:00:00 -0300 CPU Power notify
+\tCPU_Speed_Limit \t= 100
+";
+        assert_eq!(
+            parse_macos_thermal_level(full_speed).as_deref(),
+            Some("Térmica Normal (CPU 100%)")
+        );
+
+        let warning = "2026-05-01 12:00:00 -0300 Thermal warning level: 2\n";
+        assert_eq!(
+            parse_macos_thermal_level(warning).as_deref(),
+            Some("Alerta térmica (nivel 2)")
         );
     }
 }
