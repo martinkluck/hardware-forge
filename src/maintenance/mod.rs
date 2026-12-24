@@ -159,19 +159,32 @@ pub fn scan_temp_caches() -> Vec<TempCacheTarget> {
         }
     }
 
-    // 3. macOS DiagnosticReports / Crash logs (safe diagnostic logs).
+    // 3. macOS DiagnosticReports / Crash logs and Homebrew download cache.
     #[cfg(target_os = "macos")]
     if let Some(home) = dirs::home_dir() {
-        let diag = home.join("Library/Logs/DiagnosticReports");
-        if diag.exists() {
-            let (b, c) = measure_dir_shallow(&diag, 2);
-            targets.push(TempCacheTarget {
-                id: "macos-diag-logs".into(),
-                label: "Reportes de diagnóstico y crash logs (macOS)".into(),
-                path: diag,
-                size_bytes: b,
-                file_count: c,
-            });
+        for (id, label, rel) in [
+            (
+                "macos-diag-logs",
+                "Reportes de diagnóstico y crash logs (macOS)",
+                "Library/Logs/DiagnosticReports",
+            ),
+            (
+                "macos-brew-cache",
+                "Caché de descargas de Homebrew",
+                "Library/Caches/Homebrew",
+            ),
+        ] {
+            let dir = home.join(rel);
+            if dir.exists() {
+                let (b, c) = measure_dir_shallow(&dir, 2);
+                targets.push(TempCacheTarget {
+                    id: id.into(),
+                    label: label.into(),
+                    path: dir,
+                    size_bytes: b,
+                    file_count: c,
+                });
+            }
         }
     }
 
@@ -321,6 +334,18 @@ pub fn toggle_macos_launch_agent(
 }
 
 #[cfg(target_os = "windows")]
+fn windows_startup_folder() -> Option<PathBuf> {
+    dirs::config_dir()
+        .map(|roaming| roaming.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_disabled_startup_folder() -> Option<PathBuf> {
+    dirs::config_dir()
+        .map(|roaming| roaming.join("Microsoft\\Windows\\Start Menu\\Programs\\Startup.disabled"))
+}
+
+#[cfg(target_os = "windows")]
 fn list_windows_startup_items() -> Vec<StartupItem> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -356,35 +381,82 @@ foreach ($entry in @(
 $res | ConvertTo-Json -Compress
 "#;
 
-    let out = Command::new("powershell")
+    let mut items = Vec::new();
+    if let Ok(out) = Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output();
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != "null" {
+            if trimmed.starts_with('[') {
+                items.extend(serde_json::from_str::<Vec<StartupItem>>(trimmed).unwrap_or_default());
+            } else if let Ok(item) = serde_json::from_str::<StartupItem>(trimmed) {
+                items.push(item);
+            }
+        }
+    }
 
-    let Ok(out) = out else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
+    // Also include shell:Startup folder shortcuts/scripts.
+    for (dir_opt, enabled) in [
+        (windows_startup_folder(), true),
+        (windows_disabled_startup_folder(), false),
+    ] {
+        if let Some(dir) = dir_opt
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                    && !fname.eq_ignore_ascii_case("desktop.ini")
+                {
+                    items.push(StartupItem {
+                        id: format!("folder:{fname}"),
+                        name: fname.to_string(),
+                        detail: format!("[shell:Startup] {}", path.display()),
+                        enabled,
+                    });
+                }
+            }
+        }
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Vec::new();
-    }
-    if trimmed.starts_with('[') {
-        serde_json::from_str::<Vec<StartupItem>>(trimmed).unwrap_or_default()
-    } else {
-        serde_json::from_str::<StartupItem>(trimmed)
-            .map(|item| vec![item])
-            .unwrap_or_default()
-    }
+
+    items.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    items
 }
 
 #[cfg(target_os = "windows")]
 fn toggle_windows_startup_item(id: &str, enable: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    if let Some(fname) = id.strip_prefix("folder:") {
+        let enabled_dir = windows_startup_folder()
+            .context("No se pudo localizar la carpeta shell:Startup de Windows")?;
+        let disabled_dir = windows_disabled_startup_folder()
+            .context("No se pudo localizar la carpeta Startup.disabled de Windows")?;
+        let (src_dir, dst_dir) = if enable {
+            (disabled_dir, enabled_dir)
+        } else {
+            (enabled_dir, disabled_dir)
+        };
+        fs::create_dir_all(&dst_dir)?;
+        let src = src_dir.join(fname);
+        let dst = dst_dir.join(fname);
+        if src.exists() {
+            fs::rename(&src, &dst).with_context(|| {
+                format!("No se pudo mover {} a {}", src.display(), dst.display())
+            })?;
+        }
+        return Ok(());
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let escaped = id.replace('\'', "''");

@@ -488,12 +488,22 @@ where
     let block = vec![0x5Au8; 1024 * 1024]; // 1 MB chunk
     let write_start = Instant::now();
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .read(true)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true).read(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        let mut file = opts.open(&path).or_else(|_| {
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&path)
+        })?;
         for idx in 0..size_mb {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());

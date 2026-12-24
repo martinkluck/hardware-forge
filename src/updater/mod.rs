@@ -13,11 +13,14 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Repository slug hosting HardwareForge releases.
 pub const REPO_SLUG: &str = "martinkluck/hardware-forge";
 /// Current application version embedded from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Universal macOS `.app.zip` asset used when updating inside a `.app` bundle.
+pub const MACOS_APP_ZIP_ASSET: &str = "HardwareForge-macos-universal.app.zip";
 
 /// Metadata describing an available update from GitHub Releases.
 #[derive(Debug, Clone)]
@@ -66,13 +69,49 @@ pub fn platform_binary_asset_name() -> &'static str {
     {
         "hardware-forge-windows-x86_64.exe"
     }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "hardware-forge-windows-arm64.exe"
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
     )))]
     {
         "hardware-forge-unsupported"
+    }
+}
+
+/// If `exe_path` resides inside a macOS `*.app/Contents/MacOS/<bin>` bundle,
+/// returns the path to the enclosing `*.app` directory.
+pub fn detect_macos_app_bundle_path(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    if app_bundle.extension()?.to_str()? == "app" {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn current_macos_app_bundle() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().ok()?;
+        detect_macos_app_bundle_path(&exe)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -113,18 +152,25 @@ pub fn check_for_updates(token: Option<&str>) -> Result<UpdateCheckOutcome> {
         });
     }
 
+    // When running from a macOS `.app` bundle, prefer the full `.app.zip` archive so
+    // Info.plist version metadata and bundle code signature stay in sync after updating.
     let wanted = platform_binary_asset_name();
-    let binary_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == wanted)
-        .ok_or_else(|| {
-            anyhow!(
-                "El release {} no contiene el binario '{}'",
-                release.tag_name,
-                wanted
-            )
-        })?;
+    let binary_asset = if current_macos_app_bundle().is_some() {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == MACOS_APP_ZIP_ASSET)
+            .or_else(|| release.assets.iter().find(|a| a.name == wanted))
+    } else {
+        release.assets.iter().find(|a| a.name == wanted)
+    }
+    .ok_or_else(|| {
+        anyhow!(
+            "El release {} no contiene el artefacto '{}'",
+            release.tag_name,
+            wanted
+        )
+    })?;
 
     let checksums_api_url = release
         .assets
@@ -182,7 +228,15 @@ pub fn download_and_install(info: &UpdateInfo, token: &str) -> Result<()> {
     // 3. Verify SHA-256 before touching the filesystem.
     verify_sha256(&bytes, &expected_hash)?;
 
-    // 4. Write to a unique temp file and atomically replace current executable.
+    // 4a. macOS `.app` bundle atomic replacement when running inside HardwareForge.app.
+    #[cfg(target_os = "macos")]
+    if info.binary_asset_name.ends_with(".app.zip")
+        && let Some(app_bundle) = current_macos_app_bundle()
+    {
+        return install_macos_app_bundle_zip(&bytes, &app_bundle);
+    }
+
+    // 4b. Write to a unique temp file and atomically replace current executable.
     let mut temp_bin = tempfile::Builder::new()
         .prefix("hardware-forge-update-")
         .suffix(".bin")
@@ -205,6 +259,78 @@ pub fn download_and_install(info: &UpdateInfo, token: &str) -> Result<()> {
     //    for Apple Silicon AMFI/Gatekeeper when relaunching with `open -n`.
     #[cfg(target_os = "macos")]
     resign_macos_app_bundle_if_applicable();
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_app_bundle_zip(zip_bytes: &[u8], target_app: &Path) -> Result<()> {
+    use std::fs;
+    use std::process::Command;
+
+    let stage_dir = tempfile::Builder::new()
+        .prefix("hardware-forge-app-update-")
+        .tempdir()
+        .context("No se pudo crear directorio temporal para actualizar HardwareForge.app")?;
+    let zip_path = stage_dir.path().join("update.app.zip");
+    fs::write(&zip_path, zip_bytes)?;
+
+    let extract_status = Command::new("/usr/bin/ditto")
+        .args(["-xk"])
+        .arg(&zip_path)
+        .arg(stage_dir.path())
+        .status()
+        .context("No se pudo ejecutar ditto para descomprimir HardwareForge.app")?;
+    if !extract_status.success() {
+        bail!("Error descomprimiendo el bundle de actualización (.app.zip)");
+    }
+
+    let extracted_app = stage_dir.path().join("HardwareForge.app");
+    if !extracted_app.exists() {
+        bail!("El archivo .app.zip no contiene HardwareForge.app");
+    }
+
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&extracted_app)
+        .output();
+
+    let backup_app = target_app.with_extension("app.old");
+    let direct_replace = (|| -> std::io::Result<()> {
+        if backup_app.exists() {
+            let _ = fs::remove_dir_all(&backup_app);
+        }
+        fs::rename(target_app, &backup_app)?;
+        if let Err(err) = fs::rename(&extracted_app, target_app) {
+            let _ = fs::rename(&backup_app, target_app);
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&backup_app);
+        Ok(())
+    })();
+
+    if direct_replace.is_err() {
+        let src_esc = extracted_app.to_string_lossy().replace('\'', "'\\''");
+        let dst_esc = target_app.to_string_lossy().replace('\'', "'\\''");
+        let shell_cmd = format!(
+            "rm -rf '{dst_esc}.old' && mv '{dst_esc}' '{dst_esc}.old' && mv '{src_esc}' '{dst_esc}' && rm -rf '{dst_esc}.old'"
+        );
+        let applescript = format!(
+            "do shell script \"{}\" with administrator privileges",
+            shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let out = Command::new("osascript")
+            .args(["-e", &applescript])
+            .output()
+            .context("No se pudo solicitar permisos para actualizar HardwareForge.app")?;
+        if !out.status.success() {
+            bail!(
+                "No se pudo reemplazar {}: {}",
+                target_app.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
 
     Ok(())
 }
@@ -281,6 +407,17 @@ mod tests {
         assert!(is_newer_version("0.1.0", "v0.2.0").unwrap());
         assert!(!is_newer_version("0.2.0", "v0.2.0").unwrap());
         assert!(!is_newer_version("0.2.0", "v0.1.9").unwrap());
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_path() {
+        let inside = Path::new("/Applications/HardwareForge.app/Contents/MacOS/hardware-forge");
+        assert_eq!(
+            detect_macos_app_bundle_path(inside),
+            Some(PathBuf::from("/Applications/HardwareForge.app"))
+        );
+        let raw_bin = Path::new("/usr/local/bin/hardware-forge");
+        assert_eq!(detect_macos_app_bundle_path(raw_bin), None);
     }
 
     #[test]
