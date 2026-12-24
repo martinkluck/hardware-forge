@@ -356,9 +356,18 @@ if ($ramSticks.Count -gt 0) {{
             "Adaptador de red activo".to_string()
         };
 
+        let has_battery = !parsed.battery.trim().is_empty();
+        let mut battery_summary = non_empty_or(parsed.battery, "Desktop / Alimentación AC");
+        if has_battery {
+            let powercfg_a = run_stdout("powercfg", &["/a"]).unwrap_or_default();
+            if detect_windows_modern_standby(&powercfg_a) {
+                battery_summary = format!("{battery_summary} · S0ix");
+            }
+        }
+
         HardwareExtras {
             gpu_summary: non_empty_or(parsed.gpu, "Adaptador de pantalla Windows"),
-            battery_summary: non_empty_or(parsed.battery, "Desktop / Alimentación AC"),
+            battery_summary,
             disk_health_summary,
             ram_details,
             link_speed_summary,
@@ -920,6 +929,41 @@ fn parse_windows_power_scheme(output: &str) -> String {
     }
 }
 
+/// Detects whether Windows Modern Standby (`S0 Low Power Idle` / S0ix) is active
+/// from `powercfg /a` output, scanning only the "available sleep states" section
+/// so S3-only systems that list S0 under "not available" are not misclassified.
+pub fn detect_windows_modern_standby(powercfg_a_output: &str) -> bool {
+    let mut seen_header = false;
+    let mut seen_available_entry = false;
+
+    for line in powercfg_a_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if seen_available_entry {
+                break;
+            }
+            continue;
+        }
+
+        let is_indented = line.starts_with(' ') || line.starts_with('\t');
+        if !is_indented && trimmed.ends_with(':') {
+            if seen_header {
+                break;
+            }
+            seen_header = true;
+            continue;
+        }
+
+        seen_available_entry = true;
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("(s0") || lower.contains("s0 low power idle") || lower.contains("s0ix") {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn ps_escape(input: &str) -> String {
     input.replace('\'', "''")
 }
@@ -1134,5 +1178,55 @@ mod tests {
                 .contains("Get-NetAdapterAdvancedProperty")
         );
         assert!(im.command_preview.contains("'*InterruptModeration'"));
+    }
+
+    #[test]
+    fn detects_windows_modern_standby_english_and_spanish() {
+        let en_s0ix = "\
+The following sleep states are available on this system:
+    Standby (S0 Low Power Idle) Network Connected
+    Hibernate
+    Fast Startup
+
+The following sleep states are not available on this system:
+    Standby (S3)
+        The system firmware does not support this standby state.
+";
+        assert!(detect_windows_modern_standby(en_s0ix));
+
+        let es_s0ix = "\
+Los siguientes estados de suspensión están disponibles en este sistema:
+    En espera (S0 de bajo consumo inactivo) Conectado a la red
+    Hibernar
+    Inicio rápido
+
+Los siguientes estados de suspensión no están disponibles en este sistema:
+    En espera (S3)
+        El firmware del sistema no es compatible con este estado de espera.
+";
+        assert!(detect_windows_modern_standby(es_s0ix));
+
+        let en_s3_only = "\
+The following sleep states are available on this system:
+    Standby (S3)
+    Hibernate
+
+The following sleep states are not available on this system:
+    Standby (S0 Low Power Idle)
+        The system firmware does not support this standby state.
+";
+        assert!(!detect_windows_modern_standby(en_s3_only));
+
+        let es_s3_only = "\
+Los siguientes estados de suspensión están disponibles en este sistema:
+    En espera (S3)
+    Hibernar
+
+Los siguientes estados de suspensión no están disponibles en este sistema:
+    En espera (S0 de bajo consumo inactivo)
+        El firmware del sistema no es compatible con este estado de espera.
+";
+        assert!(!detect_windows_modern_standby(es_s3_only));
+        assert!(!detect_windows_modern_standby(""));
     }
 }

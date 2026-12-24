@@ -432,6 +432,47 @@ pub trait SystemAdapter: Send + Sync {
     fn execute_plan(&self, plan: &ExecutionPlan) -> Result<ExecutionReport>;
 }
 
+/// Opens a directory in the native OS file manager, or reveals a specific file
+/// inside its parent folder (Finder on macOS, Explorer on Windows).
+pub fn open_in_file_manager(path: &std::path::Path) -> Result<()> {
+    let is_file = path.is_file();
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if is_file {
+            cmd.arg("-R");
+        }
+        cmd.arg(path)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("No se pudo abrir Finder para {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Intentionally avoid CREATE_NO_WINDOW since explorer.exe is a GUI application.
+        let mut cmd = std::process::Command::new("explorer");
+        if is_file {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path.as_os_str());
+            cmd.arg(arg);
+        } else {
+            cmd.arg(path);
+        }
+        cmd.spawn().map_err(|e| {
+            anyhow::anyhow!("No se pudo abrir Explorer para {}: {e}", path.display())
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (path, is_file);
+        anyhow::bail!("Apertura en gestor de archivos no soportada en este sistema operativo.")
+    }
+}
+
 /// Returns the native [`SystemAdapter`] for the current operating system.
 pub fn native_adapter() -> Box<dyn SystemAdapter> {
     #[cfg(target_os = "macos")]
