@@ -15,6 +15,7 @@
 //! - [`ui`]: Precision telemetry GPUI desktop interface.
 
 pub mod benchmarks;
+pub mod cli;
 pub mod config;
 pub mod hardware;
 pub mod i18n;

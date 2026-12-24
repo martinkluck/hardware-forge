@@ -13,6 +13,7 @@ use hardware_forge::benchmarks::history::BenchmarkHistory;
 use hardware_forge::benchmarks::{
     TestKind, run_cpu_stress, run_disk_io, run_frame_pacing, run_ram_integrity,
 };
+use hardware_forge::cli::{DiagnosticReport, ProfileDiffReport};
 use hardware_forge::hardware::smart::DiskSmartReport;
 use hardware_forge::hardware::{HealthStatus, TelemetryCollector};
 use hardware_forge::maintenance::{
@@ -393,4 +394,162 @@ fn e2e_updater_semver_and_checksum_pipeline() {
     let expected = extract_checksum(&manifest, "hardware-forge-windows-x86_64.exe").unwrap();
     verify_sha256(payload, &expected).unwrap();
     assert!(verify_sha256(b"corrupted-bytes", &expected).is_err());
+}
+
+#[test]
+fn e2e_cli_help_version_and_usage_errors() {
+    let bin = env!("CARGO_BIN_EXE_hardware-forge");
+
+    let help = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("spawn hardware-forge --help");
+    assert!(
+        help.status.success(),
+        "--help failed: {}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("HardwareForge"));
+    assert!(stdout.contains("--diagnose"));
+    assert!(stdout.contains("--export-report"));
+    assert!(stdout.contains("--profile-diff"));
+
+    let ver = Command::new(bin)
+        .arg("--version")
+        .output()
+        .expect("spawn hardware-forge --version");
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("HardwareForge"));
+
+    let bad_profile = Command::new(bin)
+        .args(["--profile-diff", "not-a-profile"])
+        .output()
+        .expect("spawn hardware-forge --profile-diff invalid");
+    assert_eq!(bad_profile.status.code(), Some(2));
+    assert!(!bad_profile.stderr.is_empty());
+
+    let missing_arg = Command::new(bin)
+        .arg("--export-report")
+        .output()
+        .expect("spawn hardware-forge --export-report without path");
+    assert_eq!(missing_arg.status.code(), Some(2));
+    assert!(!missing_arg.stderr.is_empty());
+}
+
+#[test]
+fn e2e_cli_profile_diff_json_and_human() {
+    let bin = env!("CARGO_BIN_EXE_hardware-forge");
+
+    let json_out = Command::new(bin)
+        .args(["--profile-diff", "developer", "--json"])
+        .output()
+        .expect("spawn hardware-forge --profile-diff developer --json");
+    assert!(
+        json_out.status.success(),
+        "--profile-diff --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let diff: ProfileDiffReport =
+        serde_json::from_slice(&json_out.stdout).expect("valid ProfileDiffReport JSON on stdout");
+    assert_eq!(diff.profile, ProfileKind::Developer);
+    assert_eq!(diff.profile_slug, "developer");
+    assert!(diff.total_settings > 0);
+    assert_eq!(diff.pending_count + diff.optimal_count, diff.total_settings);
+    assert_eq!(diff.pending.len(), diff.pending_count);
+    assert_eq!(diff.optimal.len(), diff.optimal_count);
+
+    let human_out = Command::new(bin)
+        .args(["--profile-diff", "developer"])
+        .output()
+        .expect("spawn hardware-forge --profile-diff developer");
+    assert!(
+        human_out.status.success(),
+        "--profile-diff human failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&human_out.stdout).contains("developer"));
+}
+
+#[test]
+fn e2e_cli_export_report_markdown_and_html() {
+    let dir = TempDir::new().unwrap();
+    let md_path = dir.path().join("report.md");
+    let html_path = dir.path().join("report.html");
+    let bin = env!("CARGO_BIN_EXE_hardware-forge");
+
+    let md_out = Command::new(bin)
+        .args(["--export-report", &md_path.to_string_lossy()])
+        .output()
+        .expect("spawn hardware-forge --export-report report.md");
+    assert!(
+        md_out.status.success(),
+        "--export-report md failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&md_out.stdout)
+            .trim()
+            .ends_with("report.md")
+    );
+    let md_body = fs::read_to_string(&md_path).expect("markdown report file exists");
+    assert!(md_body.starts_with("# "));
+    assert!(md_body.contains("Health Score"));
+
+    let html_out = Command::new(bin)
+        .args(["--export-report", &html_path.to_string_lossy()])
+        .output()
+        .expect("spawn hardware-forge --export-report report.html");
+    assert!(
+        html_out.status.success(),
+        "--export-report html failed: {}",
+        String::from_utf8_lossy(&html_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&html_out.stdout)
+            .trim()
+            .ends_with("report.html")
+    );
+    let html_body = fs::read_to_string(&html_path).expect("html report file exists");
+    assert!(html_body.contains("<!DOCTYPE html>"));
+    assert!(html_body.contains("Health Score"));
+}
+
+#[test]
+fn e2e_cli_diagnose_json_returns_valid_report() {
+    let bin = env!("CARGO_BIN_EXE_hardware-forge");
+
+    let out = Command::new(bin)
+        .args(["--diagnose", "--json"])
+        .output()
+        .expect("spawn hardware-forge --diagnose --json");
+    assert!(
+        out.status.success(),
+        "--diagnose --json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: DiagnosticReport =
+        serde_json::from_slice(&out.stdout).expect("valid DiagnosticReport JSON on stdout");
+    assert!(!report.version.is_empty());
+    assert!(report.hardware.logical_cores >= 1);
+    assert!(report.hardware.ram_total_gb > 0.0);
+    assert_eq!(report.benchmarks.len(), 3);
+    assert!(
+        report
+            .benchmarks
+            .iter()
+            .any(|b| b.kind == TestKind::CpuStress)
+    );
+    assert!(
+        report
+            .benchmarks
+            .iter()
+            .any(|b| b.kind == TestKind::RamIntegrity)
+    );
+    assert!(
+        report
+            .benchmarks
+            .iter()
+            .any(|b| b.kind == TestKind::FramePacing)
+    );
 }
