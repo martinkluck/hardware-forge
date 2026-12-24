@@ -372,9 +372,86 @@ impl HardwareForgeApp {
         self.config.effective_locale()
     }
 
+    pub(super) fn theme_palette(&self) -> theme::ThemePalette {
+        theme::ThemePalette::for_mode(self.config.theme)
+    }
+
     pub(super) fn set_language(&mut self, locale: Locale, cx: &mut Context<Self>) {
         self.config.language = Some(locale);
         let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub(super) fn set_theme(&mut self, mode: theme::ThemeMode, cx: &mut Context<Self>) {
+        self.config.theme = mode;
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    pub(super) fn export_config_json(&mut self, cx: &mut Context<Self>) {
+        let extra = settings_view::settings_extra_copy(self.locale());
+        match self.config.export_portable_json() {
+            Ok(path) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((
+                        format!("{}: {}", extra.banner_export_ok, path.display()),
+                        false,
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message =
+                        Some((format!("{}: {err}", extra.banner_export_err), true));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn import_config_json(&mut self, cx: &mut Context<Self>) {
+        let extra = settings_view::settings_extra_copy(self.locale());
+        let Some(path) = AppConfig::find_latest_portable_config() else {
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.banner_message = Some((extra.banner_import_not_found.into(), true));
+            }
+            cx.notify();
+            return;
+        };
+        match self.config.import_portable_json_preserving_token(&path) {
+            Ok(imported) => {
+                self.config = imported;
+                let _ = self.config.save();
+                if let Some(state) = self.bridge.lock().ok().and_then(|g| g.system_state.clone()) {
+                    let recs = profiles::evaluate_profile_with_custom(
+                        self.config.active_profile,
+                        &self.config.custom_profile,
+                        &state,
+                    );
+                    self.selected_keys = recs
+                        .iter()
+                        .filter(|r| !r.already_optimal)
+                        .map(|r| r.key)
+                        .collect();
+                    self.selection_initialized = true;
+                }
+                let updated_extra = settings_view::settings_extra_copy(self.locale());
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((
+                        format!("{}: {}", updated_extra.banner_import_ok, path.display()),
+                        false,
+                    ));
+                }
+            }
+            Err(err) => {
+                if let Ok(mut guard) = self.bridge.lock() {
+                    guard.banner_message = Some((
+                        format!("{} '{}': {err}", extra.banner_import_err, path.display()),
+                        true,
+                    ));
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -1610,6 +1687,8 @@ impl Render for HardwareForgeApp {
                 .into_any_element(),
         };
 
+        let palette = self.theme_palette();
+
         div()
             .id("hardware-forge-root")
             .track_focus(&self.root_focus)
@@ -1640,8 +1719,8 @@ impl Render for HardwareForgeApp {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(theme::BG_CANVAS))
-            .text_color(rgb(theme::TEXT_PRIMARY))
+            .bg(rgb(palette.bg_canvas))
+            .text_color(rgb(palette.text_primary))
             .child(self.render_rail(&b.latest_hardware, b.available_update.is_some(), cx))
             .child(
                 div()
@@ -1677,9 +1756,9 @@ impl Render for HardwareForgeApp {
                                                 .p(px(12.))
                                                 .rounded(px(6.))
                                                 .bg(if is_err {
-                                                    rgb(0x2F1215)
+                                                    rgb(palette.status_fail_bg)
                                                 } else {
-                                                    rgb(0x0D2B22)
+                                                    rgb(palette.status_pass_bg)
                                                 })
                                                 .border_1()
                                                 .border_color(if is_err {
@@ -1692,7 +1771,7 @@ impl Render for HardwareForgeApp {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .text_size(px(12.))
-                                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                                        .text_color(rgb(palette.text_primary))
                                                         .child(msg),
                                                 )
                                                 .child(
@@ -1705,9 +1784,9 @@ impl Render for HardwareForgeApp {
                                                         .cursor_pointer()
                                                         .text_size(px(12.))
                                                         .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(theme::TEXT_SECONDARY))
-                                                        .hover(|s| {
-                                                            s.bg(rgb(theme::BG_CONTROL_HOVER))
+                                                        .text_color(rgb(palette.text_secondary))
+                                                        .hover(move |s| {
+                                                            s.bg(rgb(palette.bg_control_hover))
                                                         })
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             if let Ok(mut guard) =
