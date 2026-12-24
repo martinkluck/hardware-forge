@@ -215,15 +215,13 @@ pub fn download_and_install(info: &UpdateInfo, token: &str) -> Result<()> {
             )
         })?;
 
-    // 2. Download the binary asset bytes.
-    let bytes = client
-        .get(&info.binary_api_url)
-        .header(AUTHORIZATION, format!("Bearer {token}"))
-        .header(ACCEPT, "application/octet-stream")
-        .send()
-        .context("Error descargando el binario de actualización")?
-        .error_for_status()?
-        .bytes()?;
+    // 2. Download the binary asset bytes (with 1 automatic retry on transient stream drop).
+    let bytes = download_asset_bytes(
+        &client,
+        &info.binary_api_url,
+        token,
+        "el binario de actualización",
+    )?;
 
     // 3. Verify SHA-256 before touching the filesystem.
     verify_sha256(&bytes, &expected_hash)?;
@@ -391,9 +389,37 @@ pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
+fn download_asset_bytes(client: &Client, url: &str, token: &str, label: &str) -> Result<Vec<u8>> {
+    let mut last_err = None;
+    for attempt in 1..=2 {
+        let res = client
+            .get(url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(ACCEPT, "application/octet-stream")
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes());
+        match res {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt == 1 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("Error desconocido")))
+    .with_context(|| format!("Error descargando {label}"))
+}
+
 fn build_client() -> Result<Client> {
     Client::builder()
         .user_agent(format!("HardwareForge/{CURRENT_VERSION}"))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .context("No se pudo inicializar cliente HTTP")
 }
