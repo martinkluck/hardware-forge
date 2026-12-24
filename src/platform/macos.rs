@@ -736,7 +736,7 @@ pub fn parse_macos_thermal_level(raw: &str) -> Option<String> {
         (Some(limit), _) if limit < 100 => Some(format!("Throttling térmico (CPU {limit}%)")),
         (_, Some(level)) if level > 0 => Some(format!("Alerta térmica (nivel {level})")),
         (Some(limit), _) => Some(format!("Térmica Normal (CPU {limit}%)")),
-        (None, Some(0)) => Some("Térmica Normal".to_string()),
+        (None, Some(_)) => Some("Térmica Normal".to_string()),
         (None, None) => None,
     }
 }
