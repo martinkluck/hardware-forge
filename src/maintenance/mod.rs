@@ -7,6 +7,7 @@
 //!   reclaimable size before removing anything (never touches Documents, Desktop,
 //!   or personal data).
 
+use crate::i18n::Locale;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -522,32 +523,74 @@ impl SystemRepairAction {
         Self::WindowsUpdateReset,
     ];
 
+    /// Short display title localized for `locale`.
+    pub fn title_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::CreateRestorePoint, Locale::Es) => "Crear Punto de Restauración del SO",
+            (Self::CreateRestorePoint, Locale::En) => "Create OS Restore Point",
+            (Self::CreateRestorePoint, Locale::PtBr) => "Criar Ponto de Restauração do SO",
+            (Self::DismAndSfc, Locale::Es) => "Integridad de Windows (DISM + SFC)",
+            (Self::DismAndSfc, Locale::En) => "Windows System Integrity (DISM + SFC)",
+            (Self::DismAndSfc, Locale::PtBr) => "Integridade do Windows (DISM + SFC)",
+            (Self::NetworkReset, Locale::Es) => "Reset Completo de Pila de Red",
+            (Self::NetworkReset, Locale::En) => "Full Network Stack Reset",
+            (Self::NetworkReset, Locale::PtBr) => "Reset Completo da Pilha de Rede",
+            (Self::WindowsUpdateReset, Locale::Es) => "Limpieza y Reset de Windows Update",
+            (Self::WindowsUpdateReset, Locale::En) => "Windows Update Cache & Service Reset",
+            (Self::WindowsUpdateReset, Locale::PtBr) => "Limpeza e Reset do Windows Update",
+        }
+    }
+
     /// Short display title in Spanish.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::CreateRestorePoint => "Crear Punto de Restauración del SO",
-            Self::DismAndSfc => "Integridad de Windows (DISM + SFC)",
-            Self::NetworkReset => "Reset Completo de Pila de Red",
-            Self::WindowsUpdateReset => "Limpieza y Reset de Windows Update",
+        self.title_for(Locale::Es)
+    }
+
+    /// Plain-language explanation localized for `locale`.
+    pub fn description_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::CreateRestorePoint, Locale::Es) => {
+                "Genera un punto de restauración nativo de Windows (o snapshot local Time Machine en macOS) como respaldo extra."
+            }
+            (Self::CreateRestorePoint, Locale::En) => {
+                "Creates a native Windows restore point (or local Time Machine snapshot on macOS) as an extra safety net."
+            }
+            (Self::CreateRestorePoint, Locale::PtBr) => {
+                "Cria um ponto de restauração nativo do Windows (ou snapshot local do Time Machine no macOS) como backup extra."
+            }
+            (Self::DismAndSfc, Locale::Es) => {
+                "Ejecuta DISM /RestoreHealth y sfc /scannow para detectar y reparar archivos dañados de Windows (puede demorar varios minutos)."
+            }
+            (Self::DismAndSfc, Locale::En) => {
+                "Runs DISM /RestoreHealth and sfc /scannow to detect and repair corrupted Windows system files (may take several minutes)."
+            }
+            (Self::DismAndSfc, Locale::PtBr) => {
+                "Executa DISM /RestoreHealth e sfc /scannow para detectar e reparar arquivos corrompidos do Windows (pode levar alguns minutos)."
+            }
+            (Self::NetworkReset, Locale::Es) => {
+                "Limpia caché DNS y reinicia Winsock + pila TCP/IP (resuelve problemas de latencia, VPN o WSL; requiere reiniciar para efecto total)."
+            }
+            (Self::NetworkReset, Locale::En) => {
+                "Flushes DNS cache and resets Winsock + TCP/IP stack (fixes latency, VPN, or WSL issues; reboot recommended for full effect)."
+            }
+            (Self::NetworkReset, Locale::PtBr) => {
+                "Limpa o cache DNS e reinicia Winsock + pilha TCP/IP (corrige problemas de latência, VPN ou WSL; reinicie para efeito total)."
+            }
+            (Self::WindowsUpdateReset, Locale::Es) => {
+                "Detiene wuauserv/bits, vacía SoftwareDistribution\\Download (recupera gigabytes de caché) y reinicia Windows Update."
+            }
+            (Self::WindowsUpdateReset, Locale::En) => {
+                "Stops wuauserv/bits, clears SoftwareDistribution\\Download (reclaims gigabytes of cache), and restarts Windows Update."
+            }
+            (Self::WindowsUpdateReset, Locale::PtBr) => {
+                "Para wuauserv/bits, limpa SoftwareDistribution\\Download (libera gigabytes de cache) e reinicia o Windows Update."
+            }
         }
     }
 
     /// Plain-language explanation of what the repair does.
     pub fn description(self) -> &'static str {
-        match self {
-            Self::CreateRestorePoint => {
-                "Genera un punto de restauración nativo de Windows (o snapshot local Time Machine en macOS) como respaldo extra."
-            }
-            Self::DismAndSfc => {
-                "Ejecuta DISM /RestoreHealth y sfc /scannow para detectar y reparar archivos dañados de Windows (puede demorar varios minutos)."
-            }
-            Self::NetworkReset => {
-                "Limpia caché DNS y reinicia Winsock + pila TCP/IP (resuelve problemas de latencia, VPN o WSL; requiere reiniciar para efecto total)."
-            }
-            Self::WindowsUpdateReset => {
-                "Detiene wuauserv/bits, vacía SoftwareDistribution\\Download (recupera gigabytes de caché) y reinicia Windows Update."
-            }
-        }
+        self.description_for(Locale::Es)
     }
 
     /// Whether this repair is supported on the current operating system.

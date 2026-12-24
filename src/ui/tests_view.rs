@@ -7,6 +7,7 @@ use crate::benchmarks::history::{BenchmarkHistory, HistoryEntry};
 use crate::benchmarks::peripherals::AudioChannel;
 use crate::benchmarks::{StressMode, TestKind, TestProgress, TestResult};
 use crate::hardware::HardwareSnapshot;
+use crate::i18n;
 use gpui::{
     Context, FontWeight, IntoElement, KeyDownEvent, MouseMoveEvent, SharedString, div, prelude::*,
     px, rgb,
@@ -30,6 +31,8 @@ impl HardwareForgeApp {
         dns_running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
         let any_running = progress.is_some() || suite_running || heavy_progress.is_some();
         let mut rows = div().flex().flex_col().gap(px(10.));
 
@@ -72,7 +75,10 @@ impl HardwareForgeApp {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child(format!("QUÉ SE PROBÓ ({} ms)", r.duration_ms)),
+                                    .child(format!(
+                                        "{} ({} ms)",
+                                        c.tests_what_tested, r.duration_ms
+                                    )),
                             )
                             .child(steps_col),
                     )
@@ -86,7 +92,11 @@ impl HardwareForgeApp {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::status_color(r.status))
-                                    .child(format!("POR QUÉ DIO {}", r.status.label())),
+                                    .child(format!(
+                                        "{} {}",
+                                        c.tests_why_verdict,
+                                        r.status.label_for(locale)
+                                    )),
                             )
                             .child(
                                 div()
@@ -105,7 +115,7 @@ impl HardwareForgeApp {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::ACCENT_CYAN))
-                                    .child("ACCIÓN RECOMENDADA"),
+                                    .child(c.tests_suggested_action),
                             )
                             .child(
                                 div()
@@ -156,7 +166,7 @@ impl HardwareForgeApp {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("HISTORIAL RECIENTE (ÚLTIMAS 5 CORRIDAS)"),
+                                            .child(c.tests_recent_history),
                                     )
                                     .child(hist_col),
                             )
@@ -201,7 +211,7 @@ impl HardwareForgeApp {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(kind.title()),
+                                            .child(kind.title_for(locale)),
                                     )
                                     .child(
                                         div()
@@ -217,7 +227,7 @@ impl HardwareForgeApp {
                                                 }
                                                 None => match res {
                                                     Some(r) => r.details.clone(),
-                                                    None => kind.subtitle().to_string(),
+                                                    None => kind.subtitle_for(locale).to_string(),
                                                 },
                                             }),
                                     ),
@@ -264,7 +274,7 @@ impl HardwareForgeApp {
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                                 .child(r.primary_metric.clone()),
                                         )
-                                        .child(components::status_pill(r.status))
+                                        .child(components::status_pill_for(r.status, locale))
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!(
@@ -291,9 +301,9 @@ impl HardwareForgeApp {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(rgb(theme::ACCENT_CYAN))
                                                         .child(if is_expanded {
-                                                            "Ocultar"
+                                                            c.tests_btn_hide
                                                         } else {
-                                                            "Ver detalle"
+                                                            c.tests_btn_detail
                                                         }),
                                                 ),
                                         )
@@ -318,9 +328,9 @@ impl HardwareForgeApp {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                                     .child(if is_running {
-                                                        "Probando..."
+                                                        c.tests_btn_running
                                                     } else {
-                                                        "Ejecutar"
+                                                        c.tests_btn_run
                                                     }),
                                             ),
                                     ),
@@ -363,13 +373,13 @@ impl HardwareForgeApp {
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Pruebas Activas de Hardware"),
+                                    .child(c.tests_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Verifica estabilidad real de CPU, RAM, Disco, Red y Temporizador sin bloquear la ventana."),
+                                    .child(c.tests_subtitle),
                             ),
                     )
                     .child(
@@ -406,7 +416,7 @@ impl HardwareForgeApp {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(StressMode::Quick.label()),
+                                            .child(StressMode::Quick.label_for(locale)),
                                     ),
                             )
                             .child(
@@ -440,7 +450,7 @@ impl HardwareForgeApp {
                                             } else {
                                                 rgb(theme::TEXT_SECONDARY)
                                             })
-                                            .child(StressMode::BurnIn.label()),
+                                            .child(StressMode::BurnIn.label_for(locale)),
                                     ),
                             )
                             .when(any_running, |el| {
@@ -463,7 +473,7 @@ impl HardwareForgeApp {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::STATUS_FAIL))
-                                                .child("Cancelar"),
+                                                .child(c.tests_btn_cancel),
                                         ),
                                 )
                             })
@@ -486,7 +496,7 @@ impl HardwareForgeApp {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Exportar .md"),
+                                            .child(c.tests_btn_export_md),
                                     ),
                             )
                             .child(
@@ -508,7 +518,7 @@ impl HardwareForgeApp {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::ACCENT_CYAN))
-                                            .child("Reporte HTML/PDF"),
+                                            .child(c.tests_btn_export_html),
                                     ),
                             )
                             .child(
@@ -531,9 +541,9 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child(if suite_running {
-                                                "Ejecutando suite..."
+                                                c.tests_btn_running_suite
                                             } else {
-                                                "Ejecutar suite completa"
+                                                c.tests_btn_run_suite
                                             }),
                                     ),
                             ),
@@ -570,7 +580,7 @@ impl HardwareForgeApp {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::STATUS_WARN))
-                                                .child("Curva Térmica y Carga en Vivo (Burn-in 30 s)"),
+                                                .child(c.tests_burnin_curve),
                                         )
                                         .child(
                                             div()
@@ -609,6 +619,7 @@ impl HardwareForgeApp {
         heavy_report: &Option<HeavyBenchmarkReport>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = i18n::copy(self.locale());
         let running = heavy_progress.is_some();
         let mut stage_rows = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
         if let Some(rep) = heavy_report {
@@ -656,13 +667,13 @@ impl HardwareForgeApp {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Suite Pesada Opcional — Workstation Power Benchmark"),
+                                    .child(c.tests_heavy_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Prueba intensiva de CPU Single/Multi-Core (FP64), Inferencia IA (GEMM FP32 + INT8), Raytracing 3D (960x540) y Simulación de Compilación."),
+                                    .child(c.tests_heavy_subtitle),
                             ),
                     )
                     .child(
@@ -705,9 +716,9 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::STATUS_WARN))
                                             .child(if running {
-                                                "Ejecutando carga intensa..."
+                                                c.tests_heavy_running
                                             } else {
-                                                "Ejecutar Suite Pesada"
+                                                c.tests_heavy_btn
                                             }),
                                     ),
                             ),
@@ -741,6 +752,7 @@ impl HardwareForgeApp {
         dns_running: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = i18n::copy(self.locale());
         let mut rows = div().w_full().min_w_0().flex().flex_col();
         for (idx, item) in dns_results.iter().enumerate() {
             let servers = item.servers_csv.clone();
@@ -748,7 +760,7 @@ impl HardwareForgeApp {
             let ms_label = item
                 .avg_ms
                 .map(|m| format!("{m:.1} ms"))
-                .unwrap_or_else(|| "Sin respuesta".into());
+                .unwrap_or_else(|| c.tests_dns_no_response.into());
 
             rows = rows.child(
                 div()
@@ -843,9 +855,9 @@ impl HardwareForgeApp {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                                 .child(if idx == 0 {
-                                                    "Aplicar ganador"
+                                                    c.tests_dns_apply_winner
                                                 } else {
-                                                    "Aplicar"
+                                                    c.tests_dns_apply
                                                 }),
                                         ),
                                 )
@@ -885,13 +897,13 @@ impl HardwareForgeApp {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Benchmark Inteligente de DNS"),
+                                    .child(c.tests_dns_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Compara Cloudflare, Google, Quad9, AdGuard y OpenDNS desde tu red y aplica el más rápido con backup automático."),
+                                    .child(c.tests_dns_subtitle),
                             ),
                     )
                     .child(
@@ -915,9 +927,9 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::ACCENT_CYAN))
                                     .child(if dns_running {
-                                        "Midiendo DNS..."
+                                        c.tests_dns_running
                                     } else {
-                                        "Medir DNS más rápido"
+                                        c.tests_dns_btn
                                     }),
                             ),
                     ),
@@ -926,8 +938,9 @@ impl HardwareForgeApp {
     }
 
     pub(super) fn render_peripherals_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = i18n::copy(self.locale());
         let keys_preview = if self.last_keys.is_empty() {
-            "Hacé clic en esta zona y presioná teclas para verificar respuesta...".to_string()
+            c.tests_periph_kb_hint.to_string()
         } else {
             self.last_keys.join(" · ")
         };
@@ -948,7 +961,7 @@ impl HardwareForgeApp {
                     .text_size(px(15.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(theme::TEXT_PRIMARY))
-                    .child("Test Interactivo de Periféricos (Mouse, Teclado, Monitor y Audio)"),
+                    .child(c.tests_periph_title),
             )
             .child(
                 div()
@@ -1010,8 +1023,9 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::ACCENT_CYAN))
                                     .child(format!(
-                                        "{} Hz (pico {} Hz)",
+                                        "{} Hz ({} {} Hz)",
                                         self.mouse_tracker.live_hz(),
+                                        c.tests_periph_peak,
                                         self.mouse_tracker.peak_hz
                                     )),
                             )
@@ -1019,7 +1033,7 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme::TEXT_MUTED))
-                                    .child("Mové el mouse en círculos dentro de este recuadro."),
+                                    .child(c.tests_periph_mouse_hint),
                             ),
                     )
                     // Keyboard tester
@@ -1055,7 +1069,7 @@ impl HardwareForgeApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Teclado (detector de teclas)"),
+                                    .child(c.tests_periph_kb_title),
                             )
                             .child(
                                 div()
@@ -1092,7 +1106,7 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Audio: Canal Izquierdo"),
+                                    .child(c.tests_periph_audio_left),
                             ),
                     )
                     .child(
@@ -1113,7 +1127,7 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Audio: Canal Derecho"),
+                                    .child(c.tests_periph_audio_right),
                             ),
                     )
                     .child(
@@ -1134,7 +1148,7 @@ impl HardwareForgeApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Audio: Estéreo"),
+                                    .child(c.tests_periph_audio_both),
                             ),
                     )
                     .child(
@@ -1158,7 +1172,7 @@ impl HardwareForgeApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Monitor: Test de Píxeles Muertos"),
+                                    .child(c.tests_periph_dead_pixel),
                             ),
                     ),
             )

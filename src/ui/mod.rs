@@ -31,6 +31,7 @@ use crate::benchmarks::{self, StressMode, TestKind, TestProgress, TestResult};
 use crate::config::AppConfig;
 use crate::hardware::smart::{self, DiskSmartReport};
 use crate::hardware::{self, HardwareSnapshot, SensorBackend, TelemetryCollector};
+use crate::i18n::{self, Locale};
 use crate::maintenance::{
     self, StartupItem, SystemRepairAction, SystemRepairResult, TempCacheTarget,
 };
@@ -77,16 +78,21 @@ impl ActiveTab {
         Self::Settings,
     ];
 
-    fn label(self) -> &'static str {
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        let c = i18n::copy(locale);
         match self {
-            Self::Dashboard => "Telemetría",
-            Self::DiskHealth => "Salud de Discos",
-            Self::Tests => "Tests de Hardware",
-            Self::Profiles => "Perfiles y Optimización",
-            Self::Maintenance => "Mantenimiento",
-            Self::Snapshots => "Snapshots y Rollback",
-            Self::Settings => "Actualizaciones",
+            Self::Dashboard => c.nav_dashboard,
+            Self::DiskHealth => c.nav_disk_health,
+            Self::Tests => c.nav_tests,
+            Self::Profiles => c.nav_profiles,
+            Self::Maintenance => c.nav_maintenance,
+            Self::Snapshots => c.nav_snapshots,
+            Self::Settings => c.nav_settings,
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(Locale::Es)
     }
 }
 
@@ -360,6 +366,16 @@ impl HardwareForgeApp {
             cached_version,
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn locale(&self) -> Locale {
+        self.config.effective_locale()
+    }
+
+    pub(super) fn set_language(&mut self, locale: Locale, cx: &mut Context<Self>) {
+        self.config.language = Some(locale);
+        let _ = self.config.save();
+        cx.notify();
     }
 
     /// Refreshes `cached_bridge` only when `bridge.version()` changed (zero lock/clone on steady frames).
@@ -1256,7 +1272,13 @@ impl HardwareForgeApp {
             ),
             Err(_) => return,
         };
-        match benchmarks::export_report_html(hw.as_ref(), &results, heavy.as_ref()) {
+        let locale = self.locale();
+        match benchmarks::export_report_html_localized(
+            hw.as_ref(),
+            &results,
+            heavy.as_ref(),
+            locale,
+        ) {
             Ok(path) => {
                 if let Ok(mut guard) = self.bridge.lock() {
                     guard.banner_message = Some((
@@ -1313,7 +1335,8 @@ impl HardwareForgeApp {
             Ok(g) => (g.latest_hardware.clone(), g.test_results.clone()),
             Err(_) => return,
         };
-        match benchmarks::export_report_markdown(hw.as_ref(), &results) {
+        let locale = self.locale();
+        match benchmarks::export_report_markdown_localized(hw.as_ref(), &results, locale) {
             Ok(path) => {
                 if let Ok(mut guard) = self.bridge.lock() {
                     guard.banner_message =
@@ -1479,28 +1502,13 @@ impl Render for HardwareForgeApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Full-window solid color overlay for the interactive Dead-Pixel Monitor Test.
         if let Some(stage) = self.dead_pixel_stage {
+            let c = i18n::copy(self.locale());
             let colors: [(u32, &str, u32); 5] = [
-                (
-                    0x000000,
-                    "Negro (1/5) — clic o Espacio para siguiente · Esc para salir",
-                    0x94A3B8,
-                ),
-                (
-                    0xFFFFFF,
-                    "Blanco (2/5) — clic o Espacio para siguiente · Esc para salir",
-                    0x1E293B,
-                ),
-                (
-                    0xFF0000,
-                    "Rojo (3/5) — clic o Espacio para siguiente · Esc para salir",
-                    0xFFFFFF,
-                ),
-                (
-                    0x00FF00,
-                    "Verde (4/5) — clic o Espacio para siguiente · Esc para salir",
-                    0x0F172A,
-                ),
-                (0x0000FF, "Azul (5/5) — clic o Esc para salir", 0xFFFFFF),
+                (0x000000, c.dead_pixel_black, 0x94A3B8),
+                (0xFFFFFF, c.dead_pixel_white, 0x1E293B),
+                (0xFF0000, c.dead_pixel_red, 0xFFFFFF),
+                (0x00FF00, c.dead_pixel_green, 0x0F172A),
+                (0x0000FF, c.dead_pixel_blue, 0xFFFFFF),
             ];
             let (bg_hex, label, fg_hex) = colors[stage % colors.len()];
             let next_stage = (stage + 1 < colors.len()).then_some(stage + 1);
@@ -1730,9 +1738,11 @@ pub fn run_gui() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
+        let boot_locale = AppConfig::load().effective_locale();
+        let boot_copy = i18n::copy(boot_locale);
         cx.set_menus(vec![Menu {
             name: SharedString::from("HardwareForge"),
-            items: vec![MenuItem::action("Salir de HardwareForge", Quit)],
+            items: vec![MenuItem::action(boot_copy.menu_quit, Quit)],
         }]);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

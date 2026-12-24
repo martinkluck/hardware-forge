@@ -17,6 +17,7 @@ pub mod peripherals;
 
 use crate::benchmarks::heavy::HeavyBenchmarkReport;
 use crate::hardware::{HardwareSnapshot, HealthStatus};
+use crate::i18n::{self, Locale};
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -40,11 +41,19 @@ pub enum StressMode {
 }
 
 impl StressMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Quick => "Rápido (4 s)",
-            Self::BurnIn => "Burn-in Térmico (30 s)",
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Quick, Locale::Es) => "Rápido (4 s)",
+            (Self::Quick, Locale::En) => "Quick (4 s)",
+            (Self::Quick, Locale::PtBr) => "Rápido (4 s)",
+            (Self::BurnIn, Locale::Es) => "Burn-in Térmico (30 s)",
+            (Self::BurnIn, Locale::En) => "Thermal Burn-in (30 s)",
+            (Self::BurnIn, Locale::PtBr) => "Burn-in Térmico (30 s)",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(Locale::Es)
     }
 
     pub fn cpu_duration(self) -> Duration {
@@ -77,34 +86,100 @@ impl TestKind {
         Self::FramePacing,
     ];
 
+    /// Display name localized for `locale`.
+    pub fn title_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::CpuStress, Locale::Es) => "Estrés y estabilidad de CPU",
+            (Self::CpuStress, Locale::En) => "CPU Stress & Stability",
+            (Self::CpuStress, Locale::PtBr) => "Estresse e Estabilidade da CPU",
+            (Self::RamIntegrity, Locale::Es) => "Integridad y ancho de banda de RAM",
+            (Self::RamIntegrity, Locale::En) => "RAM Integrity & Bandwidth",
+            (Self::RamIntegrity, Locale::PtBr) => "Integridade e Largura de Banda da RAM",
+            (Self::DiskIo, Locale::Es) => "Rendimiento secuencial y 4K de Disco",
+            (Self::DiskIo, Locale::En) => "Disk Sequential & 4K Performance",
+            (Self::DiskIo, Locale::PtBr) => "Desempenho Sequencial e 4K do Disco",
+            (Self::NetworkLatency, Locale::Es) => "Latencia, Jitter, DNS y Bufferbloat",
+            (Self::NetworkLatency, Locale::En) => "Latency, Jitter, DNS & Bufferbloat",
+            (Self::NetworkLatency, Locale::PtBr) => "Latência, Jitter, DNS e Bufferbloat",
+            (Self::GpuThroughput, Locale::Es) => "Estrés y Cómputo Real de GPU (Vulkan / Metal)",
+            (Self::GpuThroughput, Locale::En) => "Real GPU Compute Stress (Vulkan / Metal)",
+            (Self::GpuThroughput, Locale::PtBr) => {
+                "Estresse e Cómputo Real de GPU (Vulkan / Metal)"
+            }
+            (Self::FramePacing, Locale::Es) => "Estabilidad de Frame Pacing / Temporizador",
+            (Self::FramePacing, Locale::En) => "Frame Pacing & System Timer Stability",
+            (Self::FramePacing, Locale::PtBr) => "Estabilidade de Frame Pacing / Temporizador",
+        }
+    }
+
     /// Display name in Spanish.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::CpuStress => "Estrés y estabilidad de CPU",
-            Self::RamIntegrity => "Integridad y ancho de banda de RAM",
-            Self::DiskIo => "Rendimiento secuencial y 4K de Disco",
-            Self::NetworkLatency => "Latencia, Jitter, DNS y Bufferbloat",
-            Self::GpuThroughput => "Estrés y Cómputo Real de GPU (Vulkan / Metal)",
-            Self::FramePacing => "Estabilidad de Frame Pacing / Temporizador",
+        self.title_for(Locale::Es)
+    }
+
+    /// Short description localized for `locale`.
+    pub fn subtitle_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::CpuStress, Locale::Es) => {
+                "Carga multi-hilo determinística y detección de throttling"
+            }
+            (Self::CpuStress, Locale::En) => {
+                "Deterministic multi-thread load and thermal throttling detection"
+            }
+            (Self::CpuStress, Locale::PtBr) => {
+                "Carga multi-thread determinística e detecção de throttling térmico"
+            }
+            (Self::RamIntegrity, Locale::Es) => {
+                "Verificación de patrones de bits (0xAA55 / PRNG) y throughput"
+            }
+            (Self::RamIntegrity, Locale::En) => {
+                "Bit-pattern integrity verification (0xAA55 / 0x55AA) and bandwidth"
+            }
+            (Self::RamIntegrity, Locale::PtBr) => {
+                "Verificação de padrões de bits (0xAA55 / 0x55AA) e largura de banda"
+            }
+            (Self::DiskIo, Locale::Es) => {
+                "Lectura/escritura secuencial (MB/s) y lectura aleatoria 4K (IOPS)"
+            }
+            (Self::DiskIo, Locale::En) => {
+                "Sequential read/write throughput (MB/s) and 4K random reads (IOPS)"
+            }
+            (Self::DiskIo, Locale::PtBr) => {
+                "Leitura/gravação sequencial (MB/s) e leitura aleatória 4K (IOPS)"
+            }
+            (Self::NetworkLatency, Locale::Es) => {
+                "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS y Bufferbloat bajo carga"
+            }
+            (Self::NetworkLatency, Locale::En) => {
+                "TCP probes to 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS timing, and loaded Bufferbloat"
+            }
+            (Self::NetworkLatency, Locale::PtBr) => {
+                "Probes TCP para 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS e Bufferbloat sob carga"
+            }
+            (Self::GpuThroughput, Locale::Es) => {
+                "Compute shader FP32 real en GPU (TFLOPS/GFLOPS, throttling e integridad VRAM)"
+            }
+            (Self::GpuThroughput, Locale::En) => {
+                "Real FP32 GPU compute shader (TFLOPS/GFLOPS, throttling, and VRAM integrity)"
+            }
+            (Self::GpuThroughput, Locale::PtBr) => {
+                "Compute shader FP32 real na GPU (TFLOPS/GFLOPS, throttling e integridade VRAM)"
+            }
+            (Self::FramePacing, Locale::Es) => {
+                "Precisión del reloj del sistema y estabilidad de intervalos de 16.6 ms"
+            }
+            (Self::FramePacing, Locale::En) => {
+                "System clock precision and 16.6 ms (60 Hz) frame-budget stability"
+            }
+            (Self::FramePacing, Locale::PtBr) => {
+                "Precisão do relógio do sistema e estabilidade de intervalos de 16,6 ms"
+            }
         }
     }
 
     /// Short description of what the test validates.
     pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::CpuStress => "Carga multi-hilo determinística y detección de throttling",
-            Self::RamIntegrity => "Verificación de patrones de bits (0xAA55 / PRNG) y throughput",
-            Self::DiskIo => "Lectura/escritura secuencial (MB/s) y lectura aleatoria 4K (IOPS)",
-            Self::NetworkLatency => {
-                "Probes TCP contra 1.1.1.1 / 8.8.8.8 / 9.9.9.9, DNS y Bufferbloat bajo carga"
-            }
-            Self::GpuThroughput => {
-                "Compute shader FP32 real en GPU (TFLOPS/GFLOPS, throttling e integridad VRAM)"
-            }
-            Self::FramePacing => {
-                "Precisión del reloj del sistema y estabilidad de intervalos de 16.6 ms"
-            }
-        }
+        self.subtitle_for(Locale::Es)
     }
 }
 
@@ -1047,66 +1122,93 @@ where
     }
 }
 
-/// Exports a clean Markdown diagnostic report with live specs and test results.
+/// Exports a clean Markdown diagnostic report in Spanish (backwards-compatible wrapper).
 pub fn export_report_markdown(
     hw: Option<&HardwareSnapshot>,
     results: &HashMap<TestKind, TestResult>,
 ) -> Result<PathBuf> {
+    export_report_markdown_localized(hw, results, Locale::Es)
+}
+
+/// Exports a clean Markdown diagnostic report with live specs and test results localized for `locale`.
+pub fn export_report_markdown_localized(
+    hw: Option<&HardwareSnapshot>,
+    results: &HashMap<TestKind, TestResult>,
+    locale: Locale,
+) -> Result<PathBuf> {
+    let c = i18n::copy(locale);
     let base_dir = dirs::desktop_dir()
         .or_else(dirs::document_dir)
         .unwrap_or_else(std::env::temp_dir);
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let path = base_dir.join(format!("HardwareForge-Reporte-{stamp}.md"));
+    let path = base_dir.join(format!("{}-{stamp}.md", c.report_file_prefix));
 
     let mut md = String::new();
-    md.push_str("# Reporte de Diagnóstico — HardwareForge\n\n");
+    md.push_str(&format!("# {}\n\n", c.report_title));
     md.push_str(&format!(
-        "- **Fecha**: {}\n",
+        "- **{}**: {}\n",
+        c.report_date,
         Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
 
     if let Some(snap) = hw {
-        md.push_str(&format!("- **Equipo**: {}\n", snap.hostname));
+        md.push_str(&format!("- **{}**: {}\n", c.report_host, snap.hostname));
         md.push_str(&format!(
-            "- **Sistema**: {} {}\n",
-            snap.os_name, snap.os_version
+            "- **{}**: {} {}\n",
+            c.report_system, snap.os_name, snap.os_version
         ));
         md.push_str(&format!(
-            "- **CPU**: {} ({} físicos / {} lógicos · {} MHz)\n",
-            snap.cpu_brand, snap.physical_cores, snap.logical_cores, snap.cpu_frequency_mhz
+            "- **CPU**: {} ({} {} / {} {} · {} MHz)\n",
+            snap.cpu_brand,
+            snap.physical_cores,
+            c.dash_cores_physical,
+            snap.logical_cores,
+            c.dash_cores_logical,
+            snap.cpu_frequency_mhz
         ));
         md.push_str(&format!(
-            "- **RAM**: {:.1} GB totales ({:.1} GB en uso · {})\n",
-            snap.ram_total_gb, snap.ram_used_gb, snap.extras.ram_details
+            "- **RAM**: {:.1} GB {} ({:.1} GB {} · {})\n",
+            snap.ram_total_gb,
+            c.report_ram_total,
+            snap.ram_used_gb,
+            c.report_ram_in_use,
+            snap.extras.ram_details
         ));
         md.push_str(&format!("- **GPU**: {}\n", snap.extras.gpu_summary));
         md.push_str(&format!(
-            "- **Almacenamiento**: {}\n",
-            snap.extras.disk_health_summary
+            "- **{}**: {}\n",
+            c.report_storage, snap.extras.disk_health_summary
         ));
         md.push_str(&format!(
-            "- **Energía/Batería**: {}\n",
-            snap.extras.battery_summary
+            "- **{}**: {}\n",
+            c.dash_row_power, snap.extras.battery_summary
         ));
         md.push_str(&format!(
             "- **Health Score**: {}/100 ({})\n\n",
             snap.health_score,
-            snap.health_status.label()
+            snap.health_status.label_for(locale)
         ));
     }
 
-    md.push_str("## Resultados de Pruebas Activas\n\n");
+    md.push_str(&format!("## {}\n\n", c.report_tests_heading));
     if results.is_empty() {
-        md.push_str("_Todavía no se ejecutaron pruebas en esta sesión._\n");
+        md.push_str(&format!("_{}_\n", c.report_no_tests));
     } else {
-        md.push_str("| Prueba | Estado | Métrica | Detalle | Duración |\n");
+        md.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            c.report_col_test,
+            c.report_col_status,
+            c.report_col_metric,
+            c.report_col_detail,
+            c.report_col_duration
+        ));
         md.push_str("|---|---|---|---|---|\n");
         for kind in TestKind::ALL {
             if let Some(r) = results.get(&kind) {
                 md.push_str(&format!(
                     "| {} | {} | `{}` | {} | {} ms |\n",
-                    kind.title(),
-                    r.status.label(),
+                    kind.title_for(locale),
+                    r.status.label_for(locale),
                     r.primary_metric,
                     r.details,
                     r.duration_ms
@@ -1120,26 +1222,41 @@ pub fn export_report_markdown(
     Ok(path)
 }
 
-/// Exports a self-contained, print/PDF-ready HTML diagnostic report including
-/// live hardware specs, standard tests, and optional Heavy Suite results.
+/// Exports a self-contained HTML diagnostic report in Spanish (backwards-compatible wrapper).
 pub fn export_report_html(
     hw: Option<&HardwareSnapshot>,
     results: &HashMap<TestKind, TestResult>,
     heavy: Option<&HeavyBenchmarkReport>,
 ) -> Result<PathBuf> {
+    export_report_html_localized(hw, results, heavy, Locale::Es)
+}
+
+/// Exports a self-contained, print/PDF-ready HTML diagnostic report localized for `locale`.
+pub fn export_report_html_localized(
+    hw: Option<&HardwareSnapshot>,
+    results: &HashMap<TestKind, TestResult>,
+    heavy: Option<&HeavyBenchmarkReport>,
+    locale: Locale,
+) -> Result<PathBuf> {
+    let c = i18n::copy(locale);
     let base_dir = dirs::desktop_dir()
         .or_else(dirs::document_dir)
         .unwrap_or_else(std::env::temp_dir);
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let path = base_dir.join(format!("HardwareForge-Reporte-{stamp}.html"));
+    let path = base_dir.join(format!("{}-{stamp}.html", c.report_file_prefix));
 
     let date_str = Local::now().format("%Y-%m-%d %H:%M:%S");
+    let lang_attr = locale.code();
+    let title_esc = escape_html(c.report_title);
+    let html_title_esc = escape_html(c.report_html_title);
+    let gen_prefix = escape_html(c.report_generated_prefix);
+    let print_hint = escape_html(c.report_print_hint);
     let mut html = format!(
         r#"<!DOCTYPE html>
-<html lang="es">
+<html lang="{lang_attr}">
 <head>
 <meta charset="utf-8"/>
-<title>HardwareForge — Reporte de Diagnóstico</title>
+<title>{title_esc}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0d0f12; color:#f1f5f9; margin:0; padding:32px; }}
   .wrap {{ max-width:920px; margin:0 auto; }}
@@ -1159,47 +1276,67 @@ pub fn export_report_html(
 </style>
 </head>
 <body><div class="wrap">
-<h1>HardwareForge — Reporte Técnico de Diagnóstico</h1>
-<div class="meta">Generado el {date_str} · Listo para imprimir o guardar como PDF (Ctrl/Cmd + P)</div>
+<h1>{html_title_esc}</h1>
+<div class="meta">{gen_prefix} {date_str} · {print_hint}</div>
 "#
     );
 
     if let Some(snap) = hw {
         html.push_str(&format!(
             r#"<div class="card">
-<h2>Resumen del Equipo · Health Score: <span class="score">{}/100</span></h2>
+<h2>{} · Health Score: <span class="score">{}/100</span></h2>
 <table>
-  <tr><th>Equipo</th><td>{}</td><th>Sistema</th><td>{} {}</td></tr>
-  <tr><th>Procesador</th><td>{} ({}F / {}L · {} MHz)</td><th>Memoria RAM</th><td>{:.1} GB ({:.1} GB en uso · {})</td></tr>
-  <tr><th>GPU</th><td>{}</td><th>Almacenamiento</th><td>{}</td></tr>
-  <tr><th>Energía / Batería</th><td>{}</td><th>Enlace de Red</th><td>{}</td></tr>
+  <tr><th>{}</th><td>{}</td><th>{}</th><td>{} {}</td></tr>
+  <tr><th>{}</th><td>{} ({}P / {}L · {} MHz)</td><th>{}</th><td>{:.1} GB ({:.1} GB {} · {})</td></tr>
+  <tr><th>GPU</th><td>{}</td><th>{}</th><td>{}</td></tr>
+  <tr><th>{}</th><td>{}</td><th>{}</th><td>{}</td></tr>
 </table>
 </div>"#,
+            escape_html(c.report_summary_heading),
             snap.health_score,
+            escape_html(c.report_host),
             escape_html(&snap.hostname),
+            escape_html(c.report_system),
             escape_html(&snap.os_name),
             escape_html(&snap.os_version),
+            escape_html(c.report_processor),
             escape_html(&snap.cpu_brand),
             snap.physical_cores,
             snap.logical_cores,
             snap.cpu_frequency_mhz,
+            escape_html(c.report_ram),
             snap.ram_total_gb,
             snap.ram_used_gb,
+            escape_html(c.report_ram_in_use),
             escape_html(&snap.extras.ram_details),
             escape_html(&snap.extras.gpu_summary),
+            escape_html(c.report_storage),
             escape_html(&snap.extras.disk_health_summary),
+            escape_html(c.dash_row_power),
             escape_html(&snap.extras.battery_summary),
+            escape_html(c.dash_row_network_link),
             escape_html(&snap.extras.link_speed_summary),
         ));
     }
 
-    html.push_str("<div class=\"card\"><h2>Pruebas Activas de Hardware</h2>");
+    html.push_str(&format!(
+        "<div class=\"card\"><h2>{}</h2>",
+        escape_html(c.tests_title)
+    ));
     if results.is_empty() {
-        html.push_str(
-            "<p style=\"color:#94a3b8\">No se ejecutaron pruebas estándar en esta sesión.</p>",
-        );
+        html.push_str(&format!(
+            "<p style=\"color:#94a3b8\">{}</p>",
+            escape_html(c.report_no_tests)
+        ));
     } else {
-        html.push_str("<table><tr><th>Prueba</th><th>Estado</th><th>Métrica</th><th>Diagnóstico</th><th>Duración</th></tr>");
+        html.push_str(&format!(
+            "<table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            escape_html(c.report_col_test),
+            escape_html(c.report_col_status),
+            escape_html(c.report_col_metric),
+            escape_html(c.report_col_diag),
+            escape_html(c.report_col_duration),
+        ));
         for kind in TestKind::ALL {
             if let Some(r) = results.get(&kind) {
                 let cls = match r.status {
@@ -1209,8 +1346,8 @@ pub fn export_report_html(
                 };
                 html.push_str(&format!(
                     "<tr><td>{}</td><td><span class=\"badge {cls}\">{}</span></td><td><code>{}</code></td><td>{}</td><td>{} ms</td></tr>",
-                    escape_html(kind.title()),
-                    r.status.label(),
+                    escape_html(kind.title_for(locale)),
+                    r.status.label_for(locale),
                     escape_html(&r.primary_metric),
                     escape_html(&r.why_verdict),
                     r.duration_ms
@@ -1223,8 +1360,13 @@ pub fn export_report_html(
 
     if let Some(h) = heavy {
         html.push_str(&format!(
-            "<div class=\"card\"><h2>Suite Pesada (Workstation) · Power Score: <span class=\"score\">{}</span></h2><table><tr><th>Carga</th><th>Resultado</th><th>Detalle</th><th>Tiempo</th></tr>",
-            h.total_power_score
+            "<div class=\"card\"><h2>{} · Power Score: <span class=\"score\">{}</span></h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            escape_html(c.report_heavy_heading),
+            h.total_power_score,
+            escape_html(c.report_col_workload),
+            escape_html(c.report_col_result),
+            escape_html(c.report_col_detail),
+            escape_html(c.report_col_time),
         ));
         for st in &h.stages {
             html.push_str(&format!(

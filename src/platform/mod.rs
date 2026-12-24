@@ -12,6 +12,7 @@ pub mod macos;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+use crate::i18n::Locale;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -139,52 +140,138 @@ impl SettingKey {
         Self::MultiplaneOverlay,
     ];
 
-    /// High-level category used to group recommendations in the UI.
-    pub fn category(self) -> &'static str {
+    /// High-level category localized for `locale`.
+    pub fn category_for(self, locale: Locale) -> &'static str {
         match self {
             Self::PowerMode
             | Self::AcSleepMinutes
             | Self::UsbSelectiveSuspend
-            | Self::Hibernation => "Energía",
+            | Self::Hibernation => match locale {
+                Locale::Es => "Energía",
+                Locale::En => "Power",
+                Locale::PtBr => "Energia",
+            },
             Self::DnsServers
             | Self::NetworkPowerSaving
             | Self::NetworkLowLatency
-            | Self::DeliveryOptimization => "Red",
+            | Self::DeliveryOptimization => match locale {
+                Locale::Es => "Red",
+                Locale::En => "Network",
+                Locale::PtBr => "Rede",
+            },
             Self::GameMode
             | Self::ForegroundPriority
             | Self::GpuHardwareScheduling
             | Self::MultiplaneOverlay
-            | Self::MouseAcceleration => "Sistema y GPU",
+            | Self::MouseAcceleration => match locale {
+                Locale::Es => "Sistema y GPU",
+                Locale::En => "System & GPU",
+                Locale::PtBr => "Sistema e GPU",
+            },
             Self::BackgroundApps
             | Self::WindowsTelemetry
             | Self::LongPathsEnabled
             | Self::EndTaskOnTaskbar
-            | Self::BingStartSearch => "Windows / Privacidad",
+            | Self::BingStartSearch => match locale {
+                Locale::Es => "Windows / Privacidad",
+                Locale::En => "Windows / Privacy",
+                Locale::PtBr => "Windows / Privacidade",
+            },
+        }
+    }
+
+    /// High-level category used to group recommendations in the UI.
+    pub fn category(self) -> &'static str {
+        self.category_for(Locale::Es)
+    }
+
+    /// Human-readable title localized for `locale`.
+    pub fn title_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::PowerMode, Locale::Es) => "Plan de energía",
+            (Self::PowerMode, Locale::En) => "Power plan",
+            (Self::PowerMode, Locale::PtBr) => "Plano de energia",
+            (Self::AcSleepMinutes, Locale::Es) => "Suspensión conectado a corriente (AC)",
+            (Self::AcSleepMinutes, Locale::En) => "Sleep timeout on AC power",
+            (Self::AcSleepMinutes, Locale::PtBr) => "Suspensão na tomada (AC)",
+            (Self::DnsServers, Locale::Es) => "Servidores DNS primarios",
+            (Self::DnsServers, Locale::En) => "Primary DNS servers",
+            (Self::DnsServers, Locale::PtBr) => "Servidores DNS primários",
+            (Self::NetworkPowerSaving, Locale::Es) => "Ahorro de energía en placa de red",
+            (Self::NetworkPowerSaving, Locale::En) => "Network adapter power saving",
+            (Self::NetworkPowerSaving, Locale::PtBr) => "Economia de energia na placa de rede",
+            (Self::NetworkLowLatency, Locale::Es) => "Baja latencia TCP / Red",
+            (Self::NetworkLowLatency, Locale::En) => "Low-latency TCP / Network",
+            (Self::NetworkLowLatency, Locale::PtBr) => "Baixa latência TCP / Rede",
+            (Self::GameMode, Locale::Es) => "Modo de rendimiento interactivo / Game Mode",
+            (Self::GameMode, Locale::En) => "Interactive performance / Game Mode",
+            (Self::GameMode, Locale::PtBr) => "Modo de desempenho interativo / Game Mode",
+            (Self::ForegroundPriority, Locale::Es) => "Prioridad de aplicaciones en primer plano",
+            (Self::ForegroundPriority, Locale::En) => "Foreground application priority",
+            (Self::ForegroundPriority, Locale::PtBr) => {
+                "Prioridade de aplicativos em primeiro plano"
+            }
+            (Self::UsbSelectiveSuspend, Locale::Es) => "Suspensión selectiva de puertos USB (AC)",
+            (Self::UsbSelectiveSuspend, Locale::En) => "USB selective suspend (AC)",
+            (Self::UsbSelectiveSuspend, Locale::PtBr) => "Suspensão seletiva de portas USB (AC)",
+            (Self::GpuHardwareScheduling, Locale::Es) => {
+                "Programación de GPU acelerada por hardware (HAGS)"
+            }
+            (Self::GpuHardwareScheduling, Locale::En) => {
+                "Hardware-Accelerated GPU Scheduling (HAGS)"
+            }
+            (Self::GpuHardwareScheduling, Locale::PtBr) => {
+                "Agendamento de GPU acelerado por hardware (HAGS)"
+            }
+            (Self::MouseAcceleration, Locale::Es) => {
+                "Aceleración del mouse (Enhance Pointer Precision)"
+            }
+            (Self::MouseAcceleration, Locale::En) => {
+                "Mouse acceleration (Enhance Pointer Precision)"
+            }
+            (Self::MouseAcceleration, Locale::PtBr) => {
+                "Aceleração do mouse (Aprimorar precisão do ponteiro)"
+            }
+            (Self::DeliveryOptimization, Locale::Es) => {
+                "Windows Update P2P (Delivery Optimization)"
+            }
+            (Self::DeliveryOptimization, Locale::En) => {
+                "Windows Update P2P (Delivery Optimization)"
+            }
+            (Self::DeliveryOptimization, Locale::PtBr) => {
+                "Windows Update P2P (Otimização de Entrega)"
+            }
+            (Self::BackgroundApps, Locale::Es) => "Apps en segundo plano (Microsoft Store/UWP)",
+            (Self::BackgroundApps, Locale::En) => "Background apps (Microsoft Store/UWP)",
+            (Self::BackgroundApps, Locale::PtBr) => "Apps em segundo plano (Microsoft Store/UWP)",
+            (Self::WindowsTelemetry, Locale::Es) => "Telemetría de diagnóstico de Windows",
+            (Self::WindowsTelemetry, Locale::En) => "Windows diagnostic telemetry",
+            (Self::WindowsTelemetry, Locale::PtBr) => "Telemetria de diagnóstico do Windows",
+            (Self::Hibernation, Locale::Es) => "Hibernación en PC de escritorio (hiberfil.sys)",
+            (Self::Hibernation, Locale::En) => "Desktop hibernation (hiberfil.sys)",
+            (Self::Hibernation, Locale::PtBr) => "Hibernação em desktop (hiberfil.sys)",
+            (Self::LongPathsEnabled, Locale::Es) => "Rutas largas de archivos (>260 caracteres)",
+            (Self::LongPathsEnabled, Locale::En) => "Long file paths (>260 characters)",
+            (Self::LongPathsEnabled, Locale::PtBr) => {
+                "Caminhos longos de arquivos (>260 caracteres)"
+            }
+            (Self::EndTaskOnTaskbar, Locale::Es) => "Finalizar tarea con clic derecho en barra",
+            (Self::EndTaskOnTaskbar, Locale::En) => "End Task on taskbar right-click",
+            (Self::EndTaskOnTaskbar, Locale::PtBr) => {
+                "Finalizar tarefa no menu da barra de tarefas"
+            }
+            (Self::BingStartSearch, Locale::Es) => "Búsqueda web de Bing en Menú Inicio",
+            (Self::BingStartSearch, Locale::En) => "Bing web search in Start Menu",
+            (Self::BingStartSearch, Locale::PtBr) => "Busca web do Bing no Menu Iniciar",
+            (Self::MultiplaneOverlay, Locale::Es) => "Multiplane Overlay de GPU (DWM MPO)",
+            (Self::MultiplaneOverlay, Locale::En) => "GPU Multiplane Overlay (DWM MPO)",
+            (Self::MultiplaneOverlay, Locale::PtBr) => "Multiplane Overlay da GPU (DWM MPO)",
         }
     }
 
     /// Human-readable title in Spanish for the UI.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::PowerMode => "Plan de energía",
-            Self::AcSleepMinutes => "Suspensión conectado a corriente (AC)",
-            Self::DnsServers => "Servidores DNS primarios",
-            Self::NetworkPowerSaving => "Ahorro de energía en placa de red",
-            Self::NetworkLowLatency => "Baja latencia TCP / Red",
-            Self::GameMode => "Modo de rendimiento interactivo / Game Mode",
-            Self::ForegroundPriority => "Prioridad de aplicaciones en primer plano",
-            Self::UsbSelectiveSuspend => "Suspensión selectiva de puertos USB (AC)",
-            Self::GpuHardwareScheduling => "Programación de GPU acelerada por hardware (HAGS)",
-            Self::MouseAcceleration => "Aceleración del mouse (Enhance Pointer Precision)",
-            Self::DeliveryOptimization => "Windows Update P2P (Delivery Optimization)",
-            Self::BackgroundApps => "Apps en segundo plano (Microsoft Store/UWP)",
-            Self::WindowsTelemetry => "Telemetría de diagnóstico de Windows",
-            Self::Hibernation => "Hibernación en PC de escritorio (hiberfil.sys)",
-            Self::LongPathsEnabled => "Rutas largas de archivos (>260 caracteres)",
-            Self::EndTaskOnTaskbar => "Finalizar tarea con clic derecho en barra",
-            Self::BingStartSearch => "Búsqueda web de Bing en Menú Inicio",
-            Self::MultiplaneOverlay => "Multiplane Overlay de GPU (DWM MPO)",
-        }
+        self.title_for(Locale::Es)
     }
 }
 

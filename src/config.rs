@@ -5,6 +5,7 @@
 //! fine-grained GitHub PAT in the OS credential store (macOS Keychain /
 //! Windows Credential Manager) via `keyring`.
 
+use crate::i18n::Locale;
 use crate::profiles::{CustomProfileSettings, ProfileKind};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,9 @@ pub struct AppConfig {
     /// Editable custom profile settings (persisted and exportable as JSON).
     #[serde(default)]
     pub custom_profile: CustomProfileSettings,
+    /// Optional user-selected UI & report language (`None` = detect from OS).
+    #[serde(default)]
+    pub language: Option<Locale>,
 }
 
 impl Default for AppConfig {
@@ -35,6 +39,7 @@ impl Default for AppConfig {
             github_token: None,
             auto_check_updates: true,
             custom_profile: CustomProfileSettings::default(),
+            language: None,
         }
     }
 }
@@ -137,6 +142,11 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Resolves the active UI/report locale, falling back to OS detection.
+    pub fn effective_locale(&self) -> Locale {
+        self.language.unwrap_or_else(Locale::detect_system)
+    }
+
     /// Resolves the effective GitHub token:
     /// 1. User OS keyring / in-memory config (`github_token`)
     /// 2. Runtime `HARDWAREFORGE_UPDATE_TOKEN` environment variable
@@ -192,6 +202,7 @@ mod tests {
             github_token: Some("github_pat_secret_test".into()),
             auto_check_updates: true,
             custom_profile: CustomProfileSettings::default(),
+            language: None,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(!json.contains("github_pat_secret_test"));

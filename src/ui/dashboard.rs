@@ -2,6 +2,7 @@
 
 use super::{ActiveTab, HardwareForgeApp, ProcessSort, TelemetryDetail, components, theme};
 use crate::hardware::{self, HardwareSnapshot, SensorBackend};
+use crate::i18n;
 use crate::updater::CURRENT_VERSION;
 use gpui::{
     Context, FontWeight, IntoElement, KeyDownEvent, SharedString, div, img, prelude::*, px, rgb,
@@ -15,6 +16,8 @@ impl HardwareForgeApp {
         has_update: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
         let mut nav = div().flex().flex_col().gap(px(4.));
 
         for (idx, tab) in ActiveTab::ALL.into_iter().enumerate() {
@@ -60,7 +63,7 @@ impl HardwareForgeApp {
                             } else {
                                 rgb(theme::TEXT_SECONDARY)
                             })
-                            .child(tab.label()),
+                            .child(tab.label_for(locale)),
                     )
                     .child(
                         div()
@@ -107,9 +110,9 @@ impl HardwareForgeApp {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("SALUD DEL EQUIPO"),
+                                .child(c.rail_health_header),
                         )
-                        .child(components::status_pill(snap.health_status)),
+                        .child(components::status_pill_for(snap.health_status, locale)),
                 )
                 .child(
                     div()
@@ -126,7 +129,7 @@ impl HardwareForgeApp {
                 .p(px(12.))
                 .text_size(px(12.))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Inicializando sensores..."),
+                .child(c.rail_initializing_sensors),
         };
 
         div()
@@ -197,14 +200,14 @@ impl HardwareForgeApp {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("PERFIL SELECCIONADO"),
+                            .child(c.rail_selected_profile),
                     )
                     .child(
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::ACCENT_CYAN))
-                            .child(self.config.active_profile.title()),
+                            .child(self.config.active_profile.title_for(locale)),
                     ),
             )
     }
@@ -216,11 +219,13 @@ impl HardwareForgeApp {
         sensor_busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
         let Some(snap) = hw else {
             return div()
                 .p(px(24.))
                 .text_color(rgb(theme::TEXT_SECONDARY))
-                .child("Leyendo telemetría de hardware...")
+                .child(c.dash_loading)
                 .into_any_element();
         };
 
@@ -233,7 +238,7 @@ impl HardwareForgeApp {
         let temp_label = snap
             .max_temp_celsius
             .map(|t| format!("{t:.1} °C"))
-            .unwrap_or_else(|| "N/D".into());
+            .unwrap_or_else(|| c.na_short.into());
 
         let mut disks_col = div().flex().flex_col().gap(px(6.));
         for disk in &snap.disks {
@@ -271,8 +276,11 @@ impl HardwareForgeApp {
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child(format!(
-                                        "{:.1} GB libres / {:.0} GB ({:.0}%)",
-                                        disk.available_gb, disk.total_gb, disk.used_percent
+                                        "{:.1} {} / {:.0} GB ({:.0}%)",
+                                        disk.available_gb,
+                                        c.dash_gb_free,
+                                        disk.total_gb,
+                                        disk.used_percent
                                     )),
                             ),
                     )
@@ -332,12 +340,14 @@ impl HardwareForgeApp {
                                     .text_size(px(13.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
                                     .child(format!(
-                                        "{} {} · {} ({} físicos / {} lógicos)",
+                                        "{} {} · {} ({} {} / {} {})",
                                         snap.os_name,
                                         snap.os_version,
                                         snap.cpu_brand,
                                         snap.physical_cores,
-                                        snap.logical_cores
+                                        c.dash_cores_physical,
+                                        snap.logical_cores,
+                                        c.dash_cores_logical
                                     )),
                             ),
                     )
@@ -346,7 +356,7 @@ impl HardwareForgeApp {
                             .flex_shrink_0()
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!("Temperatura máx.: {temp_label}")),
+                            .child(format!("{} {temp_label}", c.dash_max_temp)),
                     ),
             )
             // Primary interactive oscilloscope strip: CPU, RAM & GPU (click any card for full detail)
@@ -393,7 +403,7 @@ impl HardwareForgeApp {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Procesador (CPU)"),
+                                            .child(c.dash_cpu_card),
                                     )
                                     .child(
                                         div()
@@ -429,15 +439,17 @@ impl HardwareForgeApp {
                                             .min_w_0()
                                             .text_color(rgb(theme::TEXT_MUTED))
                                             .child(format!(
-                                                "{} MHz · {} hilos",
-                                                snap.cpu_frequency_mhz, snap.logical_cores
+                                                "{} MHz · {} {}",
+                                                snap.cpu_frequency_mhz,
+                                                snap.logical_cores,
+                                                c.dash_threads_unit
                                             )),
                                     )
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .text_color(rgb(theme::ACCENT_CYAN))
-                                            .child("Ver detalle →"),
+                                            .child(c.dash_view_detail),
                                     ),
                             ),
                     )
@@ -477,7 +489,7 @@ impl HardwareForgeApp {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Memoria (RAM)"),
+                                            .child(c.dash_ram_card),
                                     )
                                     .child(
                                         div()
@@ -520,7 +532,7 @@ impl HardwareForgeApp {
                                         div()
                                             .flex_shrink_0()
                                             .text_color(rgb(theme::SERIES_RAM))
-                                            .child("Ver detalle →"),
+                                            .child(c.dash_view_detail),
                                     ),
                             ),
                     )
@@ -562,7 +574,7 @@ impl HardwareForgeApp {
                                                 .text_size(px(13.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
-                                                .child("Gráficos (GPU)"),
+                                                .child(c.dash_gpu_card),
                                         )
                                         .child(
                                             div()
@@ -604,7 +616,7 @@ impl HardwareForgeApp {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_color(rgb(theme::SERIES_GPU))
-                                                .child("Ver detalle →"),
+                                                .child(c.dash_view_detail),
                                         ),
                                 ),
                         )
@@ -645,10 +657,10 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Subsistemas e Inventario"),
+                                    .child(c.dash_subsystems_title),
                             )
                             .child(components::ledger_row(
-                                "GPU / Gráficos",
+                                c.dash_row_gpu,
                                 match &snap.gpu_live {
                                     Some(g) => format!(
                                         "{} · {:.0}°C · {}% · {:.1}/{:.1} GB VRAM",
@@ -662,19 +674,19 @@ impl HardwareForgeApp {
                                 },
                             ))
                             .child(components::ledger_row(
-                                "Energía / Batería",
+                                c.dash_row_power,
                                 snap.extras.battery_summary.clone(),
                             ))
                             .child(components::ledger_row(
-                                "Salud de Almacenamiento",
+                                c.dash_row_storage_health,
                                 snap.extras.disk_health_summary.clone(),
                             ))
                             .child(components::ledger_row(
-                                "Enlace de Red",
+                                c.dash_row_network_link,
                                 snap.extras.link_speed_summary.clone(),
                             ))
                             .child(components::ledger_row(
-                                "Diagnóstico rápido",
+                                c.dash_row_quick_diag,
                                 snap.health_notes
                                     .first()
                                     .cloned()
@@ -699,7 +711,7 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Almacenamiento y Red"),
+                                    .child(c.dash_storage_net_title),
                             )
                             .child(disks_col)
                             .child(net_col),
@@ -756,7 +768,7 @@ impl HardwareForgeApp {
                                                 .bg(rgb(0x2E220B))
                                                 .text_size(px(10.))
                                                 .text_color(rgb(theme::STATUS_WARN))
-                                                .child("Alto consumo"),
+                                                .child(c.dash_high_usage),
                                         )
                                     }),
                             )
@@ -784,7 +796,7 @@ impl HardwareForgeApp {
                                             .bg(rgb(0x141820))
                                             .text_size(px(10.))
                                             .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("Protegido")
+                                            .child(c.dash_protected)
                                             .into_any_element()
                                     } else {
                                         div()
@@ -818,9 +830,9 @@ impl HardwareForgeApp {
                                                         rgb(theme::TEXT_SECONDARY)
                                                     })
                                                     .child(if confirming {
-                                                        "Confirmar"
+                                                        c.dash_btn_confirm
                                                     } else {
-                                                        "Cerrar"
+                                                        c.dash_btn_close_proc
                                                     }),
                                             )
                                             .into_any_element()
@@ -851,7 +863,7 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Cuellos de botella — Top 8 Procesos"),
+                                    .child(c.dash_bottlenecks_title),
                             )
                             .child(
                                 div()
@@ -888,7 +900,7 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child("Por RAM"),
+                                                    .child(c.dash_sort_ram),
                                             ),
                                     )
                                     .child(
@@ -920,7 +932,7 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                                    .child("Por CPU"),
+                                                    .child(c.dash_sort_cpu),
                                             ),
                                     ),
                             ),
@@ -937,6 +949,7 @@ impl HardwareForgeApp {
         allow_dismiss: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = i18n::copy(self.locale());
         let mut actions = div()
             .flex_shrink_0()
             .flex()
@@ -968,9 +981,9 @@ impl HardwareForgeApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_PRIMARY))
                             .child(if sensor_busy {
-                                "Iniciando...".to_string()
+                                c.dash_sensor_launching
                             } else {
-                                format!("Abrir {lbl} ahora")
+                                lbl
                             }),
                     ),
             );
@@ -996,9 +1009,9 @@ impl HardwareForgeApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                 .child(if sensor_busy {
-                                    "Instalando con winget..."
+                                    c.dash_sensor_installing
                                 } else {
-                                    "Instalar LibreHardwareMonitor (winget)"
+                                    "LibreHardwareMonitor (winget)"
                                 }),
                         ),
                 )
@@ -1041,7 +1054,7 @@ impl HardwareForgeApp {
                         this.dismissed_sensor_prompt = true;
                         cx.notify();
                     }))
-                    .child("Omitir"),
+                    .child(c.dash_sensor_dismiss),
             );
         }
 
@@ -1080,7 +1093,7 @@ impl HardwareForgeApp {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("Temperatura en vivo de CPU y RAM no detectada"),
+                            .child(c.dash_sensor_title),
                     )
                     .child(
                         div()
@@ -1100,6 +1113,7 @@ impl HardwareForgeApp {
         sensor_busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let c = i18n::copy(self.locale());
         let mut switcher = div().flex().flex_row().items_center().gap(px(6.));
         let tabs: [(TelemetryDetail, &str); 3] = [
             (TelemetryDetail::Cpu, "CPU"),
@@ -1169,37 +1183,36 @@ impl HardwareForgeApp {
                     } else {
                         rgb(theme::ACCENT_CYAN)
                     };
-                    cores_grid = cores_grid.child(
-                        div()
-                            .w(px(136.))
-                            .p(px(10.))
-                            .rounded(px(6.))
-                            .bg(rgb(0x0E1117))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_HAIRLINE))
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .text_size(px(11.))
-                                    .child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child(format!("Hilo {idx}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!("{usage:.0}%")),
-                                    ),
-                            )
-                            .child(components::progress_bar(usage, bar_color)),
-                    );
+                    cores_grid =
+                        cores_grid.child(
+                            div()
+                                .w(px(136.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(0x0E1117))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_HAIRLINE))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .text_size(px(11.))
+                                        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(
+                                            format!("{} {idx}", c.dash_detail_thread_prefix),
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                                .child(format!("{usage:.0}%")),
+                                        ),
+                                )
+                                .child(components::progress_bar(usage, bar_color)),
+                        );
                 }
 
                 let mut top_cpu = div().w_full().min_w_0().flex().flex_col();
@@ -1254,17 +1267,23 @@ impl HardwareForgeApp {
                                 108.0,
                             ))
                             .child(components::ledger_row(
-                                "Núcleos físicos / Hilos lógicos",
+                                c.dash_detail_cores_row,
                                 format!(
-                                    "{} físicos / {} lógicos",
-                                    snap.physical_cores, snap.logical_cores
+                                    "{} {} / {} {}",
+                                    snap.physical_cores,
+                                    c.dash_cores_physical,
+                                    snap.logical_cores,
+                                    c.dash_cores_logical
                                 ),
                             ))
                             .child(components::ledger_row(
-                                "Frecuencia base/actual",
+                                c.dash_detail_freq_row,
                                 format!("{} MHz", snap.cpu_frequency_mhz),
                             ))
-                            .child(components::ledger_row("Temperatura CPU", cpu_temp_str)),
+                            .child(components::ledger_row(
+                                c.dash_detail_cpu_temp_row,
+                                cpu_temp_str,
+                            )),
                     )
                     .when(
                         cfg!(target_os = "windows") && snap.cpu_temp_celsius.is_none(),
@@ -1294,8 +1313,10 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(format!(
-                                        "Carga en vivo por hilo ({} hilos)",
-                                        snap.per_core_usage.len()
+                                        "{} ({} {})",
+                                        c.dash_detail_per_thread,
+                                        snap.per_core_usage.len(),
+                                        c.dash_threads_unit
                                     )),
                             )
                             .child(cores_grid),
@@ -1316,7 +1337,7 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Top procesos por CPU"),
+                                    .child(c.dash_detail_top_cpu),
                             )
                             .child(top_cpu),
                     )
@@ -1390,8 +1411,8 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child(format!(
-                                                "Memoria del sistema · {}",
-                                                snap.extras.ram_details
+                                                "{} · {}",
+                                                c.dash_detail_sys_mem, snap.extras.ram_details
                                             )),
                                     )
                                     .child(
@@ -1415,13 +1436,16 @@ impl HardwareForgeApp {
                                 108.0,
                             ))
                             .child(components::ledger_row(
-                                "Disponible / Swap en uso",
+                                c.dash_detail_avail_swap,
                                 format!(
-                                    "{free_gb:.1} GB libres · Swap {:.2} GB",
-                                    snap.swap_used_gb
+                                    "{free_gb:.1} {} · Swap {:.2} GB",
+                                    c.dash_gb_free, snap.swap_used_gb
                                 ),
                             ))
-                            .child(components::ledger_row("Temperatura RAM", ram_temp_str)),
+                            .child(components::ledger_row(
+                                c.dash_detail_ram_temp_row,
+                                ram_temp_str,
+                            )),
                     )
                     .child(
                         div()
@@ -1440,7 +1464,8 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(format!(
-                                        "Módulos físicos instalados ({} DIMMs)",
+                                        "{} ({} DIMMs)",
+                                        c.dash_detail_dimms_title,
                                         snap.ram_modules.len()
                                     )),
                             )
@@ -1462,7 +1487,7 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Top procesos por memoria RAM"),
+                                    .child(c.dash_detail_top_ram),
                             )
                             .child(top_ram),
                     )
@@ -1473,7 +1498,7 @@ impl HardwareForgeApp {
                     return div()
                         .p(px(16.))
                         .text_color(rgb(theme::TEXT_SECONDARY))
-                        .child("No hay telemetría GPU detallada disponible.")
+                        .child(c.dash_detail_gpu_unavailable)
                         .into_any_element();
                 };
                 let vram_pct = if gpu.vram_total_mb > 0 {
@@ -1552,7 +1577,7 @@ impl HardwareForgeApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Telemetría en vivo de GPU"),
+                                    .child(c.dash_detail_gpu_live),
                             )
                             .child(components::ledger_row(
                                 "Driver NVIDIA",
@@ -1572,11 +1597,11 @@ impl HardwareForgeApp {
                             ))
                             .child(components::progress_bar(vram_pct, rgb(theme::ACCENT_CYAN)))
                             .child(components::ledger_row(
-                                "Reloj GPU (Core) / Reloj VRAM",
+                                c.dash_detail_gpu_clocks,
                                 format!("{} MHz / {} MHz", gpu.core_clock_mhz, gpu.mem_clock_mhz),
                             ))
                             .child(components::ledger_row(
-                                "Consumo energético",
+                                c.dash_detail_gpu_power,
                                 format!(
                                     "{:.1} W / {:.0} W ({power_pct:.0}%)",
                                     gpu.power_draw_w, gpu.power_limit_w
@@ -1584,7 +1609,7 @@ impl HardwareForgeApp {
                             ))
                             .child(components::progress_bar(power_pct, rgb(theme::STATUS_WARN)))
                             .child(components::ledger_row(
-                                "Ventiladores / Enlace PCIe",
+                                c.dash_detail_gpu_fans,
                                 format!(
                                     "{} · {}",
                                     gpu.fan_speed_pct
@@ -1646,7 +1671,7 @@ impl HardwareForgeApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::ACCENT_CYAN))
-                                    .child("← Volver a Telemetría"),
+                                    .child(c.dash_back_telemetry),
                             ),
                     )
                     .child(
@@ -1676,7 +1701,7 @@ impl HardwareForgeApp {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child("Cerrar (Esc)"),
+                                            .child(c.btn_close_esc),
                                     ),
                             ),
                     ),

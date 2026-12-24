@@ -4,6 +4,7 @@
 //! **Desarrollador**, or **Gamer**) into concrete, auditable OS setting targets
 //! and compares them against the live [`SystemSettingsState`].
 
+use crate::i18n::Locale;
 use crate::platform::{SettingChange, SettingKey, SystemSettingsState, parse_valid_dns_ips};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -219,36 +220,84 @@ impl ProfileKind {
         Self::Custom,
     ];
 
+    /// Display name localized for `locale`.
+    pub fn title_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::LightOffice, Locale::Es) => "Oficina Liviano",
+            (Self::LightOffice, Locale::En) => "Light Office",
+            (Self::LightOffice, Locale::PtBr) => "Escritório Leve",
+            (Self::HeavyOffice, Locale::Es) => "Oficina Pesado",
+            (Self::HeavyOffice, Locale::En) => "Heavy Office",
+            (Self::HeavyOffice, Locale::PtBr) => "Escritório Pesado",
+            (Self::Developer, Locale::Es) => "Desarrollador",
+            (Self::Developer, Locale::En) => "Developer",
+            (Self::Developer, Locale::PtBr) => "Desenvolvedor",
+            (Self::Gamer, Locale::Es | Locale::En | Locale::PtBr) => "Gamer",
+            (Self::Custom, Locale::Es) => "Personalizado",
+            (Self::Custom, Locale::En) => "Custom",
+            (Self::Custom, Locale::PtBr) => "Personalizado",
+        }
+    }
+
     /// Display name in Spanish.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::LightOffice => "Oficina Liviano",
-            Self::HeavyOffice => "Oficina Pesado",
-            Self::Developer => "Desarrollador",
-            Self::Gamer => "Gamer",
-            Self::Custom => "Personalizado",
+        self.title_for(Locale::Es)
+    }
+
+    /// Short workload summary localized for `locale`.
+    pub fn description_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::LightOffice, Locale::Es) => {
+                "Word, navegador y reuniones. Prioriza silencio térmico, eficiencia y batería."
+            }
+            (Self::LightOffice, Locale::En) => {
+                "Docs, browsing, and video calls. Prioritizes quiet thermals, efficiency, and battery."
+            }
+            (Self::LightOffice, Locale::PtBr) => {
+                "Documentos, navegador e reuniões. Prioriza silêncio térmico, eficiência e bateria."
+            }
+            (Self::HeavyOffice, Locale::Es) => {
+                "Excel pesados, macros y multitarea exigente. Prioriza respuesta sostenida al frente."
+            }
+            (Self::HeavyOffice, Locale::En) => {
+                "Large spreadsheets, macros, and heavy multitasking. Prioritizes sustained foreground responsiveness."
+            }
+            (Self::HeavyOffice, Locale::PtBr) => {
+                "Planilhas pesadas, macros e multitarefa intensa. Prioriza resposta sustentada em primeiro plano."
+            }
+            (Self::Developer, Locale::Es) => {
+                "IDEs, compilaciones, Docker y SSH. Alto rendimiento sin estrangular procesos en segundo plano."
+            }
+            (Self::Developer, Locale::En) => {
+                "IDEs, builds, Docker, and SSH. Sustained performance without throttling background workloads."
+            }
+            (Self::Developer, Locale::PtBr) => {
+                "IDEs, compilações, Docker e SSH. Alto desempenho sem limitar processos em segundo plano."
+            }
+            (Self::Gamer, Locale::Es) => {
+                "Máximo rendimiento, baja latencia de red (DNS + TCP) y prioridad total a la ventana activa."
+            }
+            (Self::Gamer, Locale::En) => {
+                "Peak performance, low network latency (DNS + TCP), and full priority for the active window."
+            }
+            (Self::Gamer, Locale::PtBr) => {
+                "Desempenho máximo, baixa latência de rede (DNS + TCP) e prioridade total para a janela ativa."
+            }
+            (Self::Custom, Locale::Es) => {
+                "Configuración editable a medida, exportable e importable en JSON entre equipos."
+            }
+            (Self::Custom, Locale::En) => {
+                "Editable custom configuration, exportable and importable as JSON across machines."
+            }
+            (Self::Custom, Locale::PtBr) => {
+                "Configuração editável sob medida, exportável e importável em JSON entre máquinas."
+            }
         }
     }
 
     /// Short workload summary explaining when to choose this profile.
     pub fn description(self) -> &'static str {
-        match self {
-            Self::LightOffice => {
-                "Word, navegador y reuniones. Prioriza silencio térmico, eficiencia y batería."
-            }
-            Self::HeavyOffice => {
-                "Excel pesados, macros y multitarea exigente. Prioriza respuesta sostenida al frente."
-            }
-            Self::Developer => {
-                "IDEs, compilaciones, Docker y SSH. Alto rendimiento sin estrangular procesos en segundo plano."
-            }
-            Self::Gamer => {
-                "Máximo rendimiento, baja latencia de red (DNS + TCP) y prioridad total a la ventana activa."
-            }
-            Self::Custom => {
-                "Configuración editable a medida, exportable e importable en JSON entre equipos."
-            }
-        }
+        self.description_for(Locale::Es)
     }
 
     /// Slug used in snapshot filenames and config files.
@@ -272,12 +321,22 @@ pub enum ImpactLevel {
 }
 
 impl ImpactLevel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::High => "Impacto Alto",
-            Self::Medium => "Impacto Medio",
-            Self::Low => "Impacto Bajo",
+    pub fn label_for(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::High, Locale::Es) => "Impacto Alto",
+            (Self::High, Locale::En) => "High Impact",
+            (Self::High, Locale::PtBr) => "Impacto Alto",
+            (Self::Medium, Locale::Es) => "Impacto Medio",
+            (Self::Medium, Locale::En) => "Medium Impact",
+            (Self::Medium, Locale::PtBr) => "Impacto Médio",
+            (Self::Low, Locale::Es) => "Impacto Bajo",
+            (Self::Low, Locale::En) => "Low Impact",
+            (Self::Low, Locale::PtBr) => "Impacto Baixo",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        self.label_for(Locale::Es)
     }
 }
 

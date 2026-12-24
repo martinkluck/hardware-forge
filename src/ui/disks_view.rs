@@ -3,6 +3,7 @@
 use super::{HardwareForgeApp, components, theme};
 use crate::hardware::HealthStatus;
 use crate::hardware::smart::{self, DiskSmartReport};
+use crate::i18n;
 use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
 
 impl HardwareForgeApp {
@@ -12,6 +13,8 @@ impl HardwareForgeApp {
         loading: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
         let any_deep = disks.iter().any(|d| d.deep_smart_read);
         let active_idx = self.selected_disk_idx.min(disks.len().saturating_sub(1));
 
@@ -25,7 +28,7 @@ impl HardwareForgeApp {
         for (idx, disk) in disks.iter().enumerate() {
             let selected = active_idx == idx;
             let letters = if disk.drive_letters.is_empty() {
-                format!("Disco {}", disk.index)
+                format!("{} {}", c.disks_disk_prefix, disk.index)
             } else {
                 disk.drive_letters.join(" ")
             };
@@ -36,7 +39,7 @@ impl HardwareForgeApp {
             let health_tag = disk
                 .health_percent
                 .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| disk.health_status.label().to_string());
+                .unwrap_or_else(|| disk.health_status.label_for(locale).to_string());
 
             drive_tabs = drive_tabs.child(
                 div()
@@ -107,21 +110,26 @@ impl HardwareForgeApp {
                 .text_size(px(13.))
                 .text_color(rgb(theme::TEXT_SECONDARY))
                 .child(if loading {
-                    "Escaneando discos físicos y sensores SMART..."
+                    c.disks_scanning_msg
                 } else {
-                    "No se detectaron discos físicos. Probá presionar 'Refrescar'."
+                    c.disks_empty_msg
                 })
                 .into_any_element(),
             Some(disk) => {
                 let letters_str = if disk.drive_letters.is_empty() {
                     format!("PhysicalDrive{}", disk.index)
                 } else {
-                    format!("{} (Disco {})", disk.drive_letters.join(", "), disk.index)
+                    format!(
+                        "{} ({} {})",
+                        disk.drive_letters.join(", "),
+                        c.disks_disk_prefix,
+                        disk.index
+                    )
                 };
                 let temp_display = disk
                     .temperature_c
                     .map(|t| format!("{t} °C"))
-                    .unwrap_or_else(|| "N/D".into());
+                    .unwrap_or_else(|| c.na_short.into());
                 let temp_status = match disk.temperature_c {
                     Some(t) if t >= 65 => HealthStatus::Fail,
                     Some(t) if t >= 52 => HealthStatus::Warn,
@@ -141,7 +149,7 @@ impl HardwareForgeApp {
                 };
                 let rot_str = match disk.rotation_rpm {
                     Some(rpm) if rpm > 0 => format!("{rpm} RPM"),
-                    _ => format!("{} (Sin partes móviles)", disk.media_type),
+                    _ => format!("{} ({})", disk.media_type, c.disks_no_moving_parts),
                 };
 
                 let mut attr_rows = div().w_full().min_w_0().flex().flex_col();
@@ -152,9 +160,9 @@ impl HardwareForgeApp {
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_SECONDARY))
                             .child(if cfg!(target_os = "windows") {
-                                "Windows requiere privilegios de administrador para leer las tablas crudas NVMe / SMART (igual que CrystalDiskInfo). Hacé clic en \"Leer SMART completo (Admin)\" arriba para obtener temperatura, vida útil %, TBW, horas de encendido y todos los atributos."
+                                c.disks_uac_hint
                             } else {
-                                "No se recibieron atributos SMART detallados para este volumen."
+                                c.disks_no_attrs
                             }),
                     );
                 } else {
@@ -176,35 +184,41 @@ impl HardwareForgeApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_MUTED))
                             .child(div().w(px(36.)).flex_shrink_0().child("ID"))
-                            .child(div().flex_1().min_w_0().child("ATRIBUTO SMART / NVME"))
+                            .child(div().flex_1().min_w_0().child(c.disks_col_attr))
                             .child(
                                 div()
                                     .w(px(52.))
                                     .flex_shrink_0()
                                     .text_right()
-                                    .child("ACTUAL"),
+                                    .child(c.disks_col_current),
                             )
-                            .child(div().w(px(52.)).flex_shrink_0().text_right().child("PEOR"))
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child(c.disks_col_worst),
+                            )
                             .child(
                                 div()
                                     .w(px(56.))
                                     .flex_shrink_0()
                                     .text_right()
-                                    .child("UMBRAL"),
+                                    .child(c.disks_col_threshold),
                             )
                             .child(
                                 div()
                                     .w(px(105.))
                                     .flex_shrink_0()
                                     .text_right()
-                                    .child("HEX CRUDO"),
+                                    .child(c.disks_col_raw_hex),
                             )
                             .child(
                                 div()
                                     .w(px(160.))
                                     .flex_shrink_0()
                                     .text_right()
-                                    .child("VALOR"),
+                                    .child(c.disks_col_value),
                             ),
                     );
 
@@ -339,7 +353,7 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                                    .child("ESTADO DE SALUD"),
+                                                    .child(c.disks_health_status),
                                             )
                                             .child(
                                                 div()
@@ -361,12 +375,12 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .text_color(rgb(theme::TEXT_MUTED))
                                                     .child(format!(
-                                                        "SO: {} · {}",
+                                                        "OS: {} · {}",
                                                         disk.os_health,
                                                         if disk.deep_smart_read {
-                                                            "SMART crudo verificado"
+                                                            c.disks_smart_verified
                                                         } else {
-                                                            "Solo vista básica"
+                                                            c.disks_basic_view
                                                         }
                                                     )),
                                             ),
@@ -390,7 +404,7 @@ impl HardwareForgeApp {
                                                     .text_size(px(11.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                                    .child("TEMPERATURA"),
+                                                    .child(c.disks_temp_label),
                                             )
                                             .child(
                                                 div()
@@ -436,49 +450,49 @@ impl HardwareForgeApp {
                                                 disk.model, disk.size_gb
                                             )),
                                     )
-                                    .child(components::ledger_row("Unidades / Índice", letters_str))
+                                    .child(components::ledger_row(c.disks_row_drives, letters_str))
                                     .child(components::ledger_row(
-                                        "Interfaz / Tipo",
+                                        c.disks_row_interface,
                                         format!("{} · {}", disk.interface, rot_str),
                                     ))
                                     .child(components::ledger_row(
-                                        "Firmware / Serie",
+                                        c.disks_row_firmware,
                                         format!("{} · {}", disk.firmware, disk.serial),
                                     ))
                                     .child(components::ledger_row(
-                                        "Horas encendido / Ciclos",
+                                        c.disks_row_power_on,
                                         format!(
-                                            "{} · {} encendidos",
+                                            "{} · {}",
                                             disk.power_on_hours
                                                 .map(smart::format_hours)
-                                                .unwrap_or_else(|| "N/D".into()),
+                                                .unwrap_or_else(|| c.na_short.into()),
                                             disk.power_cycles
-                                                .map(|c| c.to_string())
-                                                .unwrap_or_else(|| "N/D".into())
+                                                .map(|cnt| cnt.to_string())
+                                                .unwrap_or_else(|| c.na_short.into())
                                         ),
                                     ))
                                     .child(components::ledger_row(
-                                        "Total Leído / Escrito (TBW)",
+                                        c.disks_row_tbw,
                                         format!(
-                                            "Leído {} · Escrito {}",
+                                            "{} / {}",
                                             disk.total_reads_gb
                                                 .map(smart::format_data_volume_gb)
-                                                .unwrap_or_else(|| "N/D".into()),
+                                                .unwrap_or_else(|| c.na_short.into()),
                                             disk.total_writes_gb
                                                 .map(smart::format_data_volume_gb)
-                                                .unwrap_or_else(|| "N/D".into())
+                                                .unwrap_or_else(|| c.na_short.into())
                                         ),
                                     ))
                                     .child(components::ledger_row(
-                                        "Desgaste / Repuestos / Errores",
+                                        c.disks_row_wear,
                                         format!(
-                                            "Desgaste {} · Spare {} · Errores medios/sectores: {}",
+                                            "{} · Spare {} · Err: {}",
                                             disk.wear_used_pct
                                                 .map(|w| format!("{w}%"))
-                                                .unwrap_or_else(|| "N/D".into()),
+                                                .unwrap_or_else(|| c.na_short.into()),
                                             disk.available_spare_pct
                                                 .map(|s| format!("{s}%"))
-                                                .unwrap_or_else(|| "N/D".into()),
+                                                .unwrap_or_else(|| c.na_short.into()),
                                             disk.media_errors
                                                 .or_else(|| {
                                                     Some(
@@ -517,8 +531,10 @@ impl HardwareForgeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
                                     .child(format!(
-                                        "Atributos SMART / NVMe ({} entradas)",
-                                        disk.attributes.len()
+                                        "{} ({} {})",
+                                        c.disks_attrs_title,
+                                        disk.attributes.len(),
+                                        c.disks_entries
                                     )),
                             )
                             .child(attr_rows),
@@ -554,13 +570,13 @@ impl HardwareForgeApp {
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Salud de Discos (SMART / NVMe)"),
+                                    .child(c.disks_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Diagnóstico directo por IOCTL nativo NVMe/ATA: vida útil %, TBW, temperatura, horas encendido y tabla SMART completa."),
+                                    .child(c.disks_subtitle),
                             ),
                     )
                     .child(
@@ -589,9 +605,9 @@ impl HardwareForgeApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
                                             .child(if loading {
-                                                "Escaneando..."
+                                                c.disks_btn_scanning
                                             } else {
-                                                "Refrescar"
+                                                c.disks_btn_refresh
                                             }),
                                     ),
                             )
@@ -620,11 +636,11 @@ impl HardwareForgeApp {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT_PRIMARY))
                                                 .child(if loading {
-                                                    "Leyendo SMART..."
+                                                    c.disks_btn_reading_smart
                                                 } else if any_deep {
-                                                    "Leer umbrales ATA (Admin)"
+                                                    c.disks_btn_read_ata
                                                 } else {
-                                                    "Leer SMART completo (Admin)"
+                                                    c.disks_btn_read_full
                                                 }),
                                         ),
                                 )

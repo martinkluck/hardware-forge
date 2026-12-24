@@ -1,8 +1,9 @@
 //! Automatic pre-apply snapshots and 1-click rollback history view.
 
 use super::{HardwareForgeApp, components, theme};
+use crate::i18n;
 use crate::optimizer::ConfigSnapshot;
-use crate::platform::SystemSettingsState;
+use crate::platform::{SettingKey, SystemSettingsState};
 use gpui::{Context, FontWeight, IntoElement, SharedString, div, prelude::*, px, rgb};
 
 impl HardwareForgeApp {
@@ -12,6 +13,9 @@ impl HardwareForgeApp {
         snapshots: &[ConfigSnapshot],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let locale = self.locale();
+        let c = i18n::copy(locale);
+
         let current_preview = match system_state {
             Some(s) => div()
                 .w_full()
@@ -29,26 +33,26 @@ impl HardwareForgeApp {
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child("Estado actual del sistema (lo que respalda cada snapshot)"),
+                        .child(c.snaps_current_title),
                 )
                 .child(components::ledger_row(
-                    "Plan de energía",
+                    SettingKey::PowerMode.title_for(locale),
                     s.power_mode.clone(),
                 ))
                 .child(components::ledger_row(
-                    "Suspensión en corriente (AC)",
+                    SettingKey::AcSleepMinutes.title_for(locale),
                     format!("{} min", s.ac_sleep_minutes),
                 ))
                 .child(components::ledger_row(
-                    "Interfaz de red / DNS",
+                    c.snaps_row_net_dns,
                     format!("{} · {}", s.primary_network_service, s.dns_servers),
                 ))
                 .child(components::ledger_row(
-                    "Red (ahorro / baja latencia)",
+                    c.snaps_row_net_opts,
                     format!("{} / {}", s.network_power_saving, s.network_low_latency),
                 ))
                 .child(components::ledger_row(
-                    "Game Mode / Prioridad",
+                    c.snaps_row_game_prio,
                     format!("{} / {}", s.game_mode, s.foreground_priority),
                 )),
             None => div()
@@ -60,7 +64,7 @@ impl HardwareForgeApp {
                 .border_color(rgb(theme::BORDER_HAIRLINE))
                 .text_size(px(12.))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Leyendo estado actual del sistema..."),
+                .child(c.snaps_loading),
         };
 
         let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(10.));
@@ -76,7 +80,7 @@ impl HardwareForgeApp {
                     .border_color(rgb(theme::BORDER_HAIRLINE))
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child("Todavía no hay puntos de restauración guardados. Podés crear uno manual ahora con \"Crear snapshot ahora\" o se guardará uno automáticamente cada vez que apliques un perfil."),
+                    .child(c.snaps_empty),
             );
         } else {
             for snap in snapshots {
@@ -115,8 +119,10 @@ impl HardwareForgeApp {
                                         .text_size(px(12.))
                                         .text_color(rgb(theme::TEXT_SECONDARY))
                                         .child(format!(
-                                            "{} ajustes · Energía: {} · DNS: {} ({})",
+                                            "{} {} · {}: {} · DNS: {} ({})",
                                             snap.applied_keys.len(),
+                                            c.snaps_settings_unit,
+                                            c.snaps_power_label,
                                             snap.previous_state.power_mode,
                                             snap.previous_state.dns_servers,
                                             snap.previous_state.primary_network_service
@@ -148,7 +154,7 @@ impl HardwareForgeApp {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::STATUS_WARN))
-                                                .child("Revertir"),
+                                                .child(c.snaps_btn_revert),
                                         ),
                                 )
                                 .child(
@@ -169,7 +175,7 @@ impl HardwareForgeApp {
                                             div()
                                                 .text_size(px(12.))
                                                 .text_color(rgb(theme::TEXT_SECONDARY))
-                                                .child("Eliminar"),
+                                                .child(c.snaps_btn_delete),
                                         ),
                                 ),
                         ),
@@ -204,13 +210,13 @@ impl HardwareForgeApp {
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child("Snapshots y Rollback"),
+                                    .child(c.snaps_title),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Guardá puntos de restauración antes de optimizar para volver exactamente al estado anterior con 1 clic."),
+                                    .child(c.snaps_subtitle),
                             ),
                     )
                     .child(
@@ -238,7 +244,7 @@ impl HardwareForgeApp {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Abrir carpeta"),
+                                            .child(c.snaps_btn_open_folder),
                                     ),
                             )
                             .child(
@@ -260,7 +266,7 @@ impl HardwareForgeApp {
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child("Crear snapshot ahora"),
+                                            .child(c.snaps_btn_create),
                                     ),
                             ),
                     ),
