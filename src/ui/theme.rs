@@ -58,7 +58,7 @@ impl ThemePalette {
                 border_active: BORDER_ACTIVE,
                 text_primary: TEXT_PRIMARY,
                 text_secondary: TEXT_SECONDARY,
-                text_muted: TEXT_MUTED,
+                text_muted: 0x7B8BA0, // >= 5.0:1 WCAG AA against BG_PANEL (0x151921)
                 accent_cyan: ACCENT_CYAN,
                 accent_cyan_bg: ACCENT_CYAN_BG,
                 accent_cyan_hover: ACCENT_CYAN_HOVER,
