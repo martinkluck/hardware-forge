@@ -141,7 +141,7 @@ macro_rules! define_copy {
     };
 }
 
-/// Convenience helper returning the static [`Copy`] catalog for `locale`.
+/// Convenience helper returning the static [`struct@Copy`] catalog for `locale`.
 pub const fn copy(locale: Locale) -> &'static Copy {
     Copy::for_locale(locale)
 }
